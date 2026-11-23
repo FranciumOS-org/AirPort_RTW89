@@ -3569,7 +3569,22 @@ int rtw89_glue_awdl_sync_template(const uint8_t *bytes,size_t length)
     if (!owly_core04c_vif || !glue.up) rc=-ENETDOWN;
     else {
         rc=owly_sync_template(&owly_sync_state,bytes,length,owly_core04c_vif->addr);
-        if (rc) rc=-EINVAL;
+        if (rc) {
+            /* A refused template leaves the session unconfigured, and then
+             * every unicast frame from a peer is dropped as inactive. Say
+             * which TLVs macOS sent, so a different layout can be told. */
+            char types[120]; size_t h=0,pos=0; unsigned count=0;
+            while (bytes && pos+3<=length && count<32 && h+5<sizeof(types)) {
+                const size_t m=(size_t)bytes[pos+1]|((size_t)bytes[pos+2]<<8);
+                h+=(size_t)snprintf(types+h,sizeof(types)-h,"%u/%lu ",
+                                    (unsigned)bytes[pos],(unsigned long)m);
+                pos+=3+m; ++count;
+            }
+            types[h]=0;
+            IOLog("OWLY AWDL sync template refused: bytes=%lu tlvs(type/len)=%s\n",
+                  (unsigned long)length,h ? types : "none");
+            rc=-EINVAL;
+        }
         if (!rc) {
             if (!length) owly_sync_pause(false);
             else owly_sync_recheck();
