@@ -397,8 +397,18 @@ bool AirPort_RTW89::setupInterface()
 /*  IOService                                                           */
 /* ------------------------------------------------------------------ */
 
+extern "C" bool rtw89_btc_assume_bt_on;
+
 bool AirPort_RTW89::start(IOService *provider)
 {
+    {
+        int dummy;
+
+        /* coex: a silent Bluetooth scoreboard counts as Bluetooth on, unless
+         * -rtw89btstrict (see _update_bt_scbd() in coex.c) */
+        if (PE_parse_boot_argn("-rtw89btstrict", &dummy, sizeof(dummy)))
+            rtw89_btc_assume_bt_on = false;
+    }
     struct rtw89_glue_platform platform = {};
     struct rtw89_glue_device device = {};
     int ret;
