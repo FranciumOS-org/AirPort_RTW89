@@ -1001,6 +1001,7 @@ static void _run_coex(struct rtw89_dev *rtwdev,
 static void _write_scbd(struct rtw89_dev *rtwdev, u8 bid, u32 val, bool state);
 static u8 _sned_h2c_w2bscbd(struct rtw89_dev *rtwdev, bool force_exec, u8 bid);
 static void _update_bt_scbd(struct rtw89_dev *rtwdev, u8 bid);
+bool rtw89_btc_assume_bt_on = true;   /* macOS; see _update_bt_scbd() */
 static const char *id_to_h2c(u32 id);
 
 static void _reset_h2c_macro(struct rtw89_btc *btc)
@@ -7847,7 +7848,19 @@ static void _update_bt_scbd(struct rtw89_dev *rtwdev, u8 bid)
 			return;
 		}
 
-		if (!(val & BTC_BSCB_ON))
+		/*
+		 * macOS: the Bluetooth half of the chip runs under Apple's stack
+		 * with firmware loaded by a separate kext, and nothing there ever
+		 * sets the scoreboard's BT-on bit (BT0->WL stays 0, bt_update 0).
+		 * Taken at its word, coex decided Bluetooth was off, put the
+		 * antenna on WLAN only (ant_path WONLY, gnt_bt 0) and BLE links to
+		 * an iPhone dropped right after connecting, which took Continuity
+		 * Camera and Instant Hotspot with it. A scoreboard that has never
+		 * once said "on" is treated as silent rather than off, and the
+		 * hardware PTA shares the antenna as for an idle Bluetooth radio.
+		 * -rtw89btstrict restores the Linux behaviour.
+		 */
+		if (!(val & BTC_BSCB_ON) && !(rtw89_btc_assume_bt_on && !val))
 			bt->enable.now = 0;
 		else
 			bt->enable.now = 1;
