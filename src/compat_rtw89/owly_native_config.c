@@ -108,9 +108,14 @@ int owly_config_request(struct owly_native_config *c,bool set,unsigned number,
             if (d->length!=16 || d->encoding>1 || d->step!=3 || d->duplicate || d->fill!=255) return -EOPNOTSUPP;
             if (d->pad || d->reserved[0] || d->reserved[1] ||
                 d->tail[0] || d->tail[1] || d->tail[2] || d->tail[3]) return -EOPNOTSUPP;
-            for (i=0;i<16;i++)
-                if (d->channels[i].version>1 || d->channels[i].channel!=bound ||
-                    (d->channels[i].flags&~(bound>14 ? 0x12u : 0xau))) return -EOPNOTSUPP;
+            /* Tahoe 26.7.1 sends a mixed schedule: mostly 149, one slot on
+             * 6, idle slots 0, flags 0 (encoding 0). A slot is idle (0) or a
+             * social channel with that channel's band flags. */
+            for (i=0;i<16;i++) {
+                const uint32_t ch=d->channels[i].channel;
+                if (d->channels[i].version>1 || (ch && (ch>255 || !social((uint8_t)ch))) ||
+                    (d->channels[i].flags&~(ch>14 ? 0x12u : 0xau))) return -EOPNOTSUPP;
+            }
             for (i=16;i<32;i++)
                 if (d->channels[i].version || d->channels[i].channel || d->channels[i].flags) return -EOPNOTSUPP;
 #if !defined(OWLY_NATIVE_PEER_DATA) || !OWLY_NATIVE_PEER_DATA
