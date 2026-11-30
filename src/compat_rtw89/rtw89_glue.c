@@ -2904,7 +2904,12 @@ static bool owly_mc_should_run(void)
     rtw89_mlme_get_status(&st);
     if (st.state != RTW89_MLME_CONNECTED || st.awdl_channel_owned)
         return false;
-    /* Also on a social AP channel: the AWDL devices around may be elsewhere
+    /* RTLAirLink 811e190 also stops multichannel when the AP is on 6 or 149.
+     * Not here: on the RTL8852CE with the AP on ch 6 that single-channel mode
+     * got 0 of 109 AWDL frames acknowledged (iPhone -> Mac stopped working),
+     * while following the iPhone to 149 had about 80% acknowledged. The
+     * "no switch while data flows" half of that commit is kept below.
+     * Also on a social AP channel: the AWDL devices around may be elsewhere
      * (an iPhone on Personal Hotspot sits on 6/149, not the home AP's 44). */
     social = ieee80211_get_channel(glue_hw()->wiphy, 2437);
     return social && !(social->flags & (IEEE80211_CHAN_DISABLED |
@@ -3130,22 +3135,26 @@ static void owly_mc_work_run(struct wiphy *wiphy, struct wiphy_work *work)
         owly_mc.data_rx_seen = data_rx;
         owly_mc.data_rx_us = now;
     }
-    if (owly_mc.data_rx_us && now - owly_mc.data_rx_us < 2000000u)
+    if (owly_mc.data_rx_us && now >= owly_mc.data_rx_us &&
+        now - owly_mc.data_rx_us < OWLY_NATIVE_DATA_HOLD_US)
         busy = true;
     const bool heard = rooted || peers;
     /* Go where the followed root's domain spends most of its slots (Apple
      * devices on another network mostly sit on 149). Moving drops the link
-     * state, so move at most every 5 s, and fall back to discovery on ch 6
-     * only after 10 s without hearing a root on the chosen channel. */
+     * state, so never switch channels while data is in flight, move quickly
+     * when upgrading idle ch 6 -> 5 GHz, and fall back to discovery on ch 6
+     * only after 10 s without hearing a root on the chosen channel
+     * (RTLAirLink 811e190). */
     if (heard)
         owly_mc.root_us = now;
     uint8_t want_ch = owly_mc.channel;
-    if (follow && follow != owly_mc.channel)
+    if (follow && follow != owly_mc.channel && !busy)
         want_ch = follow;
-    else if (!heard && owly_mc.channel != 6 && now - owly_mc.root_us > 10000000u)
+    else if (!heard && !busy && owly_mc.channel != 6 && now - owly_mc.root_us > 10000000u)
         want_ch = 6;
+    const uint64_t mc_min_gap = (owly_mc.channel == 6 && want_ch != 6) ? 500000u : 5000000u;
     if (want_ch != owly_mc.channel && owly_mc_channel_ok(want_ch) &&
-        (!owly_mc.moved_us || now - owly_mc.moved_us >= 5000000u)) {
+        (!owly_mc.moved_us || now < owly_mc.moved_us || now - owly_mc.moved_us >= mc_min_gap)) {
         IOLog("OWLY multichannel: ch %u -> ch %u (%s)\n", (unsigned)owly_mc.channel,
               (unsigned)want_ch, rooted ? "root's main channel" :
               heard ? "peers' main channel" : "nobody heard: discovery");
