@@ -99,7 +99,8 @@ static int owly_peer_ba_firmware(struct owly_awdl_radio_peer *p,unsigned tid,boo
  /* RTL8852BT reaches the same BA CAM as the RTL8852B (bacam_dynamic_num 4
   * on both), so its AWDL peer aggregates the same way. */
  if(!sl || tid>=16 ||
-    (dev->chip->chip_id!=RTL8852B && dev->chip->chip_id!=RTL8852BT))return -EOPNOTSUPP;
+    (dev->chip->chip_id!=RTL8852B && dev->chip->chip_id!=RTL8852BT &&
+     dev->chip->chip_id!=RTL8852C))return -EOPNOTSUPP;
  /* Preserve H2C errors. Upstream intentionally returns success when static
   * BA CAM is full: RTL8852B can create dynamic entries automatically.
   * A missing static entry is only an error without that hardware fallback. */

@@ -24,7 +24,10 @@ int rtw89_compat_awdl_self_addr(struct ieee80211_vif *vif,const u8 *addr,bool fo
      * like it reports support_chanctx_num 2, which is what the AWDL channel
      * context needs. Taking a station's own address back on leaving AWDL is
      * exactly the same CAM write there. */
-    if(rtwdev->chip->chip_id!=RTL8852B && rtwdev->chip->chip_id!=RTL8852BT)
+    /* RTL8852C: same rtw89_fw_h2c_cam() ROLE_INFO_CHANGE (mac80211.c sends it
+     * there too) and support_chanctx_num 2. Tested on an RTL8852CE. */
+    if(rtwdev->chip->chip_id!=RTL8852B && rtwdev->chip->chip_id!=RTL8852BT &&
+       rtwdev->chip->chip_id!=RTL8852C)
         return -EOPNOTSUPP;
     if(vif->p2p || vif->type!=NL80211_IFTYPE_STATION || vif->cfg.assoc ||
        link->net_type!=RTW89_NET_TYPE_NO_LINK || rtwdev->scanning)return -EBUSY;

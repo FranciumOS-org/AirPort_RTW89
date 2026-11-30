@@ -2236,7 +2236,8 @@ static int owly_aux_program_cam(struct ieee80211_hw *hw, struct ieee80211_vif *v
 
     lockdep_assert_wiphy(hw->wiphy);
     /* Same BSSID CAM write on the RTL8852BT as on the RTL8852B. */
-    if (rtwdev->chip->chip_id != RTL8852B && rtwdev->chip->chip_id != RTL8852BT)
+    if (rtwdev->chip->chip_id != RTL8852B && rtwdev->chip->chip_id != RTL8852BT &&
+        rtwdev->chip->chip_id != RTL8852C)
         return 0;
     if (vif == glue.vif || !vif->p2p || vif->type != NL80211_IFTYPE_STATION)
         return -EINVAL;
