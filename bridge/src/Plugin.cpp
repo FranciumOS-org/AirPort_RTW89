@@ -43,6 +43,14 @@ constexpr uint8_t kFamilyUUID[16] = {
 constexpr uint8_t kFrontendUUID[16] = {
     0xc7,0x95,0x57,0xb8,0x3f,0x1c,0x39,0x98,0x91,0xbf,0x33,0xb3,0xf1,0xf4,0x8d,0x37
 };
+/* The front is not patched by this bridge. These literals are its AWDL
+ * contract: the native AirLink VIF class whose awdl# readiness property gates
+ * scopeMatches(). They survive recompiles, unlike the Mach-O build UUID, so a
+ * bridge and front from different builds can still be paired safely. */
+constexpr char kFrontendP2PClass[] = "OwlyNativeP2PInterface";
+constexpr char kFrontendReadyProperty[] = "OWLY C2 native_vif_ready";
+constexpr char kFrontendAPIProperty[] = "RTW89 Front API";
+constexpr uint32_t kFrontendAPI = 10;
 constexpr uint8_t kOpenPrefix[16] = {
     0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,
     0x41,0x55,0x41,0x54,0x53,0x50,0x4d,0x89
@@ -76,15 +84,17 @@ IOWorkLoop *notificationLoop = nullptr;
 OwlyReadiness readiness;
 uint32_t runtimeInitialization = 0;
 bool routesAttempted = false;
+char expectedFrontUUID[37];
+char actualFrontUUID[37];
 
 bool sameBytes(const void *a, const void *b, size_t count)
 {
     return memcmp(a, b, count) == 0;
 }
 
-bool loadedUUIDMatches(mach_vm_address_t address, size_t size, const uint8_t expected[16])
+bool loadedUUID(mach_vm_address_t address, size_t size, uint8_t out[16])
 {
-    if (!address || size < sizeof(mach_header_64)) return false;
+    if (!out || !address || size < sizeof(mach_header_64)) return false;
     const auto *header = reinterpret_cast<const mach_header_64 *>(address);
     if (header->magic != MH_MAGIC_64 || header->sizeofcmds > size - sizeof(*header))
         return false;
@@ -97,13 +107,80 @@ bool loadedUUIDMatches(mach_vm_address_t address, size_t size, const uint8_t exp
         if (cmd->cmdsize < sizeof(*cmd) || cmd->cmdsize > left) return false;
         if (cmd->cmd == LC_UUID) {
             if (cmd->cmdsize != sizeof(uuid_command)) return false;
-            return sameBytes(reinterpret_cast<const uuid_command *>(p)->uuid,
-                             expected, 16);
+            memcpy(out, reinterpret_cast<const uuid_command *>(p)->uuid, 16);
+            return true;
         }
         p += cmd->cmdsize;
         left -= cmd->cmdsize;
     }
     return false;
+}
+
+bool loadedUUIDMatches(mach_vm_address_t address, size_t size, const uint8_t expected[16])
+{
+    uint8_t actual[16] {};
+    return loadedUUID(address, size, actual) && sameBytes(actual, expected, 16);
+}
+
+bool loadedContains(mach_vm_address_t address, size_t size, const char *text, size_t length)
+{
+    if (!address || !text || length == 0 || size < length) return false;
+    const auto *bytes = reinterpret_cast<const uint8_t *>(address);
+    const uint8_t first = static_cast<uint8_t>(text[0]);
+    for (size_t i = 0; i + length <= size; i++)
+        if (bytes[i] == first && memcmp(bytes + i, text, length) == 0) return true;
+    return false;
+}
+
+bool loadedTextBounds(mach_vm_address_t address, size_t size,
+                      mach_vm_address_t &textStart, size_t &textSize)
+{
+    if (!address || size < sizeof(mach_header_64)) return false;
+    const auto *header = reinterpret_cast<const mach_header_64 *>(address);
+    if (header->magic != MH_MAGIC_64) return false;
+    const size_t maxCmds = size - sizeof(mach_header_64);
+    if (header->sizeofcmds > maxCmds) return false;
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(header + 1);
+    size_t left = header->sizeofcmds;
+    if (header->ncmds > left / sizeof(load_command)) return false;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (left < sizeof(load_command)) return false;
+        const auto *cmd = reinterpret_cast<const load_command *>(p);
+        if (cmd->cmdsize < sizeof(*cmd) || cmd->cmdsize > left) return false;
+        if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(segment_command_64)) {
+            const auto *seg = reinterpret_cast<const segment_command_64 *>(p);
+            if (strncmp(seg->segname, "__TEXT", sizeof(seg->segname)) == 0 && seg->vmsize > 0) {
+                textStart = address;
+                textSize = seg->vmsize < size ? static_cast<size_t>(seg->vmsize) : size;
+                return true;
+            }
+        }
+        p += cmd->cmdsize;
+        left -= cmd->cmdsize;
+    }
+    return false;
+}
+
+bool frontendABICompatible(mach_vm_address_t address, size_t size)
+{
+    mach_vm_address_t scanStart = address;
+    size_t scanSize = size;
+    (void)loadedTextBounds(address, size, scanStart, scanSize);
+    return loadedContains(scanStart, scanSize, kFrontendP2PClass, sizeof(kFrontendP2PClass) - 1) &&
+           loadedContains(scanStart, scanSize, kFrontendReadyProperty, sizeof(kFrontendReadyProperty) - 1) &&
+           loadedContains(scanStart, scanSize, kFrontendAPIProperty, sizeof(kFrontendAPIProperty) - 1);
+}
+
+void formatUUID(const uint8_t uuid[16], char out[37])
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t o = 0;
+    for (unsigned i = 0; i < 16; i++) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) out[o++] = '-';
+        out[o++] = hex[uuid[i] >> 4];
+        out[o++] = hex[uuid[i] & 0xf];
+    }
+    out[o] = '\0';
 }
 
 bool scopeMatches(IOService *vif, char name[16], uint32_t *reason = nullptr)
@@ -126,6 +203,9 @@ bool scopeMatches(IOService *vif, char name[16], uint32_t *reason = nullptr)
     for (unsigned depth = 0; provider && depth < 8; depth++, provider = provider->getProvider()) {
         if (provider->metaCast("AirPortRTW89Front")) {
             if (reason) *reason = 5;
+            const auto *api = OSDynamicCast(OSNumber, provider->getProperty(kFrontendAPIProperty));
+            if (!api || api->unsigned32BitValue() != kFrontendAPI) return false;
+            if (reason) *reason = 6;
             const auto *ready = OSDynamicCast(OSNumber, provider->getProperty("OWLY C2 native_vif_ready"));
             found = ready && ready->unsigned32BitValue() == 1;
             break;
@@ -829,9 +909,27 @@ void loaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t address
         /* Stage 1/2 callbacks record arrival only: do not dereference a target
          * header or ask the patcher to resolve or alter any target code. */
         if (!owlyStartupPlan.eventRouteAllowed()) return;
-        const bool verified = loadedUUIDMatches(address, size, kFrontendUUID);
+        uint8_t actual[16] {};
+        const bool haveActual = loadedUUID(address, size, actual);
+        const bool uuidMatch = haveActual && sameBytes(actual, kFrontendUUID, 16);
+        const bool abiFallback = !uuidMatch && frontendABICompatible(address, size);
+        const bool verified = uuidMatch || abiFallback;
+        formatUUID(kFrontendUUID, expectedFrontUUID);
+        OwlyStatus::text("OwlyEB1FrontendUUIDExpected", expectedFrontUUID);
+        if (haveActual) {
+            formatUUID(actual, actualFrontUUID);
+            OwlyStatus::text("OwlyEB1FrontendUUIDActual", actualFrontUUID);
+        } else {
+            OwlyStatus::text("OwlyEB1FrontendUUIDActual", "unreadable");
+        }
+        OwlyStatus::flag("OwlyEB1FrontendUUIDMatch", uuidMatch);
+        OwlyStatus::flag("OwlyEB1FrontendABIFallback", abiFallback);
         readiness.frontend(verified);
-        IOLog("OwlyEB1: frontend UUID %s\n", verified ? "matched" : "mismatch; inactive");
+        IOLog("OwlyEB1: frontend UUID %s; ABI markers %s; %s\n",
+            uuidMatch ? "matched" : haveActual ? "mismatch" : "unreadable",
+            abiFallback ? "matched" : "missing", verified ? "active" : "inactive");
+        if (abiFallback)
+            IOLog("OwlyEB1: frontend UUID differs from the build binding; using the AWDL ABI check\n");
         updateReady();
         return;
     }
@@ -893,6 +991,8 @@ void loaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t address
 void startPlugin()
 {
     OwlyStatus::flag("OwlyEB1PluginStartReached", true);
+    formatUUID(kFrontendUUID, expectedFrontUUID);
+    OwlyStatus::text("OwlyEB1FrontendUUIDExpected", expectedFrontUUID);
     if (checkKernelArgument("-owlyeb1off") || !owlyStartupPlan.registrationAllowed()) {
         IOLog("OwlyEB1: -owlyeb1off or no valid stage, inactive\n");
         return;

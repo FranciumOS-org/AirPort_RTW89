@@ -99,7 +99,9 @@ To **update**, run the Kext Installer from the new release.
    `MinKernel` `23.0.0`.
 8. For AirDrop: copy `OwlyAirLinkBridge.kext` out of
    `AirPort_RTW89.kext/Contents/PlugIns` into `EFI/OC/Kexts` and add it right
-   after Lilu, and add BroadTek as in [BroadTek](#broadtek).
+   after Lilu, and add BroadTek as in [BroadTek](#broadtek). The bridge is
+   bound to the front build in the same bundle, so replace the driver bundle
+   and the bridge together (`sudo efi/install.sh` does both).
 
 </details>
 
@@ -136,6 +138,12 @@ AirDrop bridge). By hand: copy it to `EFI/OC/Kexts`, add it to
 - **macOS does not start:** boot from your backup USB stick, then remove the
   kexts or restore `config.plist.pre-airport-rtw89`.
 - **WPA3 causes trouble:** add the boot-arg `-rtw89nowpa3`.
+- **AirDrop does not list the other Mac/iPhone, or `OwlyEB1FrontendVerified`
+  is `No`:** the `OwlyAirLinkBridge.kext` in EFI is probably from a different
+  build than the front. `ioreg -l -w0 | grep OwlyEB1Frontend` shows
+  `OwlyEB1FrontendUUIDExpected` and `...Actual`. Copy
+  `OwlyAirLinkBridge.kext` out of the current driver bundle's
+  `Contents/PlugIns` again, or rerun `sudo efi/install.sh`; restart afterwards.
 - **Collect logs for a report:** download the tools zip
   (`AirPort_RTW89-<version>-tools.zip`) and run `sudo tools/collect_logs.sh`.
   It makes one zip with the driver's and macOS's Wi-Fi logs. Passwords are
