@@ -695,6 +695,7 @@ int rtw89_selftest(void);
 
 #if defined(OWLY_NATIVE_PEER_DATA) && OWLY_NATIVE_PEER_DATA
 #include "owly_awdl_mc.h"
+#include "owly_native_config.h"
 #include "owly_native_link.h"
 /* ---- multichannel AWDL slot policy (owly_awdl_mc.h) ---- */
 static void test_owly_mc(void)
@@ -738,6 +739,7 @@ static void test_owly_mc(void)
      * answering while TX is paused (the radio is with the AP). */
     static struct owly_native_link link;
     static const uint8_t local[6] = {0x02, 1, 2, 3, 4, 5};
+    static const uint8_t peer[6] = {0x02, 6, 7, 8, 9, 10};
     uint16_t seq, slots = 7;
     uint32_t phase;
     unsigned peers = 9;
@@ -749,6 +751,45 @@ static void test_owly_mc(void)
     CHECK(seq == (uint16_t)((1000000 + 5 * OWLY_LINK_AW_US + 77) / OWLY_LINK_AW_US));
     CHECK(phase == (uint32_t)((1000000 + 5 * OWLY_LINK_AW_US + 77) % OWLY_LINK_AW_US));
     CHECK(slots == 0 && peers == 0);
+
+    /* Unicast IPv6 RX already received off the air must still be admitted if
+     * a multichannel leave pauses TX before BA release / workqueue runs. */
+    uint8_t ip6[48];
+    memset(ip6, 0, sizeof(ip6));
+    ip6[0] = 0x60;
+    ip6[5] = 8;
+    link.sync_enabled = true;
+    link.peers[0].used = true;
+    memcpy(link.peers[0].mac, peer, 6);
+    link.peers[0].last_rx_us = 1000000;
+    CHECK(owly_link_admit_ipv6(&link, peer, local, ip6, sizeof(ip6),
+                               1000000 + 50000) == OWLY_LINK_IPV6_ACCEPTED);
+    link.sync_enabled = false;
+    CHECK(owly_link_admit_ipv6(&link, peer, local, ip6, sizeof(ip6),
+                               1000000 + 50000) == OWLY_LINK_IPV6_INACTIVE);
+
+    /* SET129 channel sequence accepts Apple's social-6 / sparse sequences while
+     * bound on 149, while still rejecting invalid lengths, channels and tails. */
+    struct owly_native_config cfg;
+    struct owly_cfg_sequence cfg_seq;
+    memset(&cfg, 0, sizeof(cfg));
+    owly_config_sequence(&cfg_seq, 6);
+    CHECK(owly_config_request(&cfg, true, 129, &cfg_seq, local, 149) == 0);
+    cfg_seq.fill = 0;
+    cfg_seq.encoding = 3;
+    cfg_seq.channels[0].channel = 0;
+    cfg_seq.channels[0].flags = 0;
+    cfg_seq.channels[4].channel = 149;
+    cfg_seq.channels[4].flags = 0x492u; /* 80MHz | 5GHz | ACTIVE | 20MHz */
+    CHECK(owly_config_request(&cfg, true, 129, &cfg_seq, local, 149) == 0);
+    cfg_seq.channels[0].flags = 2; /* zero channel must have zero flags */
+    CHECK(owly_config_request(&cfg, true, 129, &cfg_seq, local, 149) != 0);
+    owly_config_sequence(&cfg_seq, 6);
+    cfg_seq.channels[1].channel = 36; /* non-social channel rejected */
+    CHECK(owly_config_request(&cfg, true, 129, &cfg_seq, local, 149) != 0);
+    owly_config_sequence(&cfg_seq, 6);
+    cfg_seq.channels[16].channel = 6; /* tail slot >15 must be zero */
+    CHECK(owly_config_request(&cfg, true, 129, &cfg_seq, local, 149) != 0);
 }
 #else
 static void test_owly_mc(void) {}

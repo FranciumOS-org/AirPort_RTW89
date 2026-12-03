@@ -461,10 +461,14 @@ static struct {
     uint64_t moved_us, root_us, slot_log_us;
     uint32_t switch_avg_us, lead_us;
     uint64_t data_rx_seen, data_rx_us;  /* AWDL data from peers: busy too */
-    uint64_t peer_log_us;
-    uint8_t last_follow, last_data_ch;
+    uint64_t peer_log_us, ap_peer_us;
+    uint8_t last_follow, last_data_ch, ap_peer_ch;
     bool last_rooted;
 } owly_mc;
+static bool owly_mc_social(uint8_t ch)
+{
+    return ch == 6 || ch == 44 || ch == 149;
+}
 static unsigned owly_mc_freq(uint8_t ch)
 {
     return ch == 149 ? 5745u : ch == 44 ? 5220u : 2437u;
@@ -1413,6 +1417,20 @@ static bool owly_abi6_action_to_platform(void *opaque, const uint8_t source[6],
         }
     }
     if(!admitted) {
+        if (decoded && decoded->complete && decoded->aw_period_tu == 16 &&
+            owly_mc_social(meta->channel) &&
+            meta->rssi <= 0 && meta->rssi >= -127 &&
+            source && !(source[0] & 1u) &&
+            (source[0] | source[1] | source[2] | source[3] | source[4] | source[5])) {
+            spin_lock(&owly_link_lock);
+            if (owly_mc.enabled && !owly_mc.home && !owly_mc.present &&
+                meta->channel != owly_mc.channel &&
+                memcmp(source, owly_link_state.local, 6)) {
+                owly_mc.ap_peer_ch = meta->channel;
+                owly_mc.ap_peer_us = glue_now_us();
+            }
+            spin_unlock(&owly_link_lock);
+        }
         static volatile unsigned long rejected_samples;
         const unsigned long count=__sync_add_and_fetch(&rejected_samples,1ul);
         if(count<=8ul || (count&(count-1ul))==0ul)
@@ -3007,6 +3025,10 @@ static void owly_mc_stop(void)
     owly_mc.root_slots = 0;
     owly_mc.channel = 0;
     owly_mc.home = false;
+    spin_lock(&owly_link_lock);
+    owly_mc.ap_peer_ch = 0;
+    owly_mc.ap_peer_us = 0;
+    spin_unlock(&owly_link_lock);
     owly_sync_state.presence_slots = 0;
     if (was)
         IOLog("OWLY multichannel: off\n");
@@ -3123,6 +3145,13 @@ static void owly_mc_work_run(struct wiphy *wiphy, struct wiphy_work *work)
     owly_mc.last_rooted = rooted;
     busy = owly_link_data_busy(&owly_link_state, now);
     const uint64_t data_rx = owly_link_state.data_rx_admitted;
+    if (owly_mc.ap_peer_ch &&
+        (!owly_mc.ap_peer_us || now < owly_mc.ap_peer_us ||
+         now - owly_mc.ap_peer_us > OWLY_LINK_PEER_TTL_US)) {
+        owly_mc.ap_peer_ch = 0;
+        owly_mc.ap_peer_us = 0;
+    }
+    const uint8_t ap_peer_ch = owly_mc.ap_peer_ch;
     spin_unlock(&owly_link_lock);
     /* A peer sending us data (a TLS handshake, a transfer) needs the
      * slots as much as our own queue does. */
@@ -3136,24 +3165,33 @@ static void owly_mc_work_run(struct wiphy *wiphy, struct wiphy_work *work)
     /* Go where the followed root's domain spends most of its slots (Apple
      * devices on another network mostly sit on 149). Moving drops the link
      * state, so move at most every 5 s, and fall back to discovery on ch 6
-     * only after 10 s without hearing a root on the chosen channel. */
-    if (heard)
+     * only after 10 s without hearing a root on the chosen channel while
+     * AWDL sync is actively requested. */
+    if (heard || !wanted)
         owly_mc.root_us = now;
     uint8_t want_ch = owly_mc.channel;
     if (follow && follow != owly_mc.channel)
         want_ch = follow;
-    else if (!heard && owly_mc.channel != 6 && now - owly_mc.root_us > 10000000u)
+    else if (!follow && ap_peer_ch && ap_peer_ch != owly_mc.channel)
+        want_ch = ap_peer_ch;
+    else if (!heard && wanted && owly_mc.channel != 6 && now - owly_mc.root_us > 10000000u)
         want_ch = 6;
     if (want_ch != owly_mc.channel && owly_mc_channel_ok(want_ch) &&
         (!owly_mc.moved_us || now - owly_mc.moved_us >= 5000000u)) {
         IOLog("OWLY multichannel: ch %u -> ch %u (%s)\n", (unsigned)owly_mc.channel,
               (unsigned)want_ch, rooted ? "root's main channel" :
-              heard ? "peers' main channel" : "nobody heard: discovery");
+              heard ? "peers' main channel" :
+              (!follow && ap_peer_ch == want_ch) ? "peers heard on AP channel" :
+              "nobody heard: discovery");
         owly_mc_leave();
         owly_mc.channel = want_ch;
         owly_mc.moved_us = now;
         owly_mc.root_us = now; /* a grace period to hear the root there */
         owly_mc.root_slots = 0;
+        spin_lock(&owly_link_lock);
+        owly_mc.ap_peer_ch = 0;
+        owly_mc.ap_peer_us = 0;
+        spin_unlock(&owly_link_lock);
         owly_sync_recheck(); /* rebinds AWDL to the new channel */
         wiphy_delayed_work_queue(wiphy, &owly_mc_work, usecs_to_jiffies(1000));
         return;
