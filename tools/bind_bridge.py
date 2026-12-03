@@ -4,13 +4,16 @@
 
     bind_bridge.py UUID SRC_Plugin.cpp OUT_Plugin.cpp   write a copy with the UUID
     bind_bridge.py --check UUID BINARY                  the UUID is in it exactly once
+    bind_bridge.py --check-bundle BUNDLE                the nested bridge is bound to the nested front
 
 The bridge refuses to hook anything unless the loaded front has this UUID
 (kFrontendUUID in Plugin.cpp), so it is written in at build time, as
 RTLAirLink's build.py does.
 """
 import re
+import struct
 import sys
+from pathlib import Path
 
 
 def raw(uuid):
@@ -20,7 +23,38 @@ def raw(uuid):
     return b
 
 
-if len(sys.argv) == 4 and sys.argv[1] == '--check':
+def macho_uuid(path):
+    data = Path(path).read_bytes()
+    if len(data) < 32 or struct.unpack_from('<I', data, 0)[0] != 0xfeedfacf:
+        sys.exit('bind_bridge: not a thin 64-bit Mach-O: %s' % path)
+    ncmds = struct.unpack_from('<I', data, 16)[0]
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            break
+        cmd, cmdsize = struct.unpack_from('<II', data, off)
+        if cmdsize < 8 or off + cmdsize > len(data):
+            break
+        if cmd == 0x1b:  # LC_UUID
+            if cmdsize < 24:
+                break
+            return data[off + 8:off + 24]
+        off += cmdsize
+    sys.exit('bind_bridge: no LC_UUID in %s' % path)
+
+
+if len(sys.argv) == 3 and sys.argv[1] == '--check-bundle':
+    bundle = Path(sys.argv[2])
+    front = bundle / 'Contents/PlugIns/AirPortRTW89Front.kext/Contents/MacOS/AirPortRTW89Front'
+    bridge = bundle / 'Contents/PlugIns/OwlyAirLinkBridge.kext/Contents/MacOS/OwlyAirLinkBridge'
+    uuid = macho_uuid(front)
+    n = bridge.read_bytes().count(uuid)
+    if n != 1:
+        sys.exit('bind_bridge: the bundled front UUID is in the bundled bridge %d times, not once' % n)
+    h = uuid.hex()
+    text = '-'.join([h[0:8], h[8:12], h[12:16], h[16:20], h[20:32]])
+    print('bind_bridge: bundle front %s is bound in the nested bridge' % text)
+elif len(sys.argv) == 4 and sys.argv[1] == '--check':
     n = open(sys.argv[3], 'rb').read().count(raw(sys.argv[2]))
     if n != 1:
         sys.exit('bind_bridge: the front UUID is in the bridge %d times, not once' % n)

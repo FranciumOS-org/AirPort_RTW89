@@ -2682,7 +2682,9 @@ static u32 rtw89_mac_awdl_rx_fltr(struct rtw89_dev *rtwdev, u8 mac_idx, u32 rx_f
 	 * Relax admission while keeping the station and AWDL ports active.
 	 * The sniffer bit controls passive receive and can suppress Auto-ACK.
 	 */
-	if (mac_idx == RTW89_MAC_0 && rtwdev->chip->chip_id == RTL8852B &&
+	if (mac_idx == RTW89_MAC_0 &&
+	    (rtwdev->chip->chip_id == RTL8852B ||
+	     rtwdev->chip->chip_id == RTL8852BT) &&
 	    rtwdev->hal.owly_awdl_scc_rx)
 		rx_fltr &= ~(B_AX_A_A1_MATCH | B_AX_A_BC | B_AX_A_MC |
 			     B_AX_A_UC_CAM_MATCH | B_AX_A_BC_CAM_MATCH |
@@ -2693,7 +2695,9 @@ static u32 rtw89_mac_awdl_rx_fltr(struct rtw89_dev *rtwdev, u8 mac_idx, u32 rx_f
 	 * the AP association, even with an allocated peer CAM/MACID. The stock
 	 * rtw89_roc_start() also clears UC/BC CAM drops on its active receiver.
 	 * Scans retain their broad probe-response policy. No sniffer mode. */
-	if (mac_idx == RTW89_MAC_0 && rtwdev->chip->chip_id == RTL8852B &&
+	if (mac_idx == RTW89_MAC_0 &&
+	    (rtwdev->chip->chip_id == RTL8852B ||
+	     rtwdev->chip->chip_id == RTL8852BT) &&
 	    rtwdev->hal.owly_awdl_scc_rx && !rtwdev->scanning)
 		rx_fltr |= B_AX_A_A1_MATCH;
 #endif

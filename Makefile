@@ -670,6 +670,7 @@ bundle: kext front bridge
 	@mkdir -p $(BUNDLE)/Contents/PlugIns $(BUNDLE)/Contents/Resources
 	@cp -R $(BUILD_DIR)/out/AirPortRTW89Front.kext $(BUNDLE)/Contents/PlugIns/
 	@cp -R $(BRIDGE_BUNDLE) $(BUNDLE)/Contents/PlugIns/
+	@python3 tools/bind_bridge.py --check-bundle $(BUNDLE)
 	@cp LICENSE CREDITS.md CREDITS-RTLAirLink.md $(FIRMWARE_DIR)/LICENCE.rtlwifi_firmware.txt $(BUNDLE)/Contents/Resources/
 	@cp $(BRIDGE_DIR)/vendor/Lilu/LICENSE.txt $(BUNDLE)/Contents/Resources/LICENSE-Lilu.txt
 	@git rev-parse --short HEAD > $(BUNDLE)/Contents/Resources/COMMIT

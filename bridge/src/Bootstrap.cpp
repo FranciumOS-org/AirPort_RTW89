@@ -41,6 +41,8 @@ EXPORT extern "C" kern_return_t ADDPR(kern_start)(kmod_info_t *, void *)
     OwlyStatus::flag("OwlyEB1EventRouteInstalled", false);
     OwlyStatus::flag("OwlyEB1OpenRouteInstalled", false);
     OwlyStatus::flag("OwlyEB1HooksReady", false);
+    OwlyStatus::flag("OwlyEB1FrontendUUIDMatch", false);
+    OwlyStatus::flag("OwlyEB1FrontendABIFallback", false);
     OwlyStatus::flag("OwlyEB1RuntimeInitAttempted", false);
     OwlyStatus::flag("OwlyEB1RuntimeInitSucceeded", false);
     lilu_get_boot_args("liludelay", &ADDPR(debugPrintDelay), sizeof(ADDPR(debugPrintDelay)));
