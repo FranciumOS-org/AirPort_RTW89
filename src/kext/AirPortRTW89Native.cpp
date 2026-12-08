@@ -2321,6 +2321,32 @@ int AirPort_RTW89::nativeRequest(bool isSet, int number, void *data)
 
 /* Only invoked for this controller's acknowledged role-6 cookie. The family
  * owns the kernel buffers. No userspace pointer is dereferenced on this path. */
+#if defined(OWLY_AWDL_SOFTWARE_SYNC) && OWLY_AWDL_SOFTWARE_SYNC
+/* The software AWDL state as ioreg properties. Published after every GET117,
+ * SET117 and SET151, so ioreg is not left showing the state from before
+ * macOS enabled sync (#22: all "No" while sync requests were being logged). */
+static void owlyPublishAWDLSync(IORegistryEntry *e)
+{
+    struct rtw89_glue_awdl_sync_status st={};
+    if (rtw89_glue_awdl_sync_status(&st)) return;
+    e->setProperty("OwlySoftwareAWDLEnabled",st.enabled);
+    e->setProperty("OwlySoftwareAWDLScanPaused",st.scan_paused);
+    e->setProperty("OwlySoftwareAWDLActive",st.active);
+    e->setProperty("OwlySoftwareAWDLTemplate",st.has_template);
+    e->setProperty("OwlySoftwareAWDLRequested",st.requested);
+    e->setProperty("OwlySoftwareAWDLHandoffs",st.handed_off,64);
+    e->setProperty("OwlySoftwareAWDLFailures",st.failed,64);
+#if defined(OWLY_NATIVE_PEER_DATA) && OWLY_NATIVE_PEER_DATA
+    e->setProperty("OwlyNativeMIHandoffs",st.native_mi_handed_off,64);
+#endif
+    e->setProperty("OwlyNativeConfigMask",st.config_mask,32);
+    e->setProperty("OwlyNativeConfigMasterChannel",st.master_channel,32);
+    e->setProperty("OwlyNativeConfigSyncRole",st.sync_role,32);
+    e->setProperty("OwlyNativeConfigPSFPeriodMS",st.psf_period_ms,32);
+    e->setProperty("OwlyNativeConfigRSSIDrops",st.rejected_rssi,64);
+}
+#endif
+
 int AirPort_RTW89::nativeAwdlSyncRequest(bool isSet,int number,void *data)
 {
 #if defined(OWLY_AWDL_SOFTWARE_SYNC) && OWLY_AWDL_SOFTWARE_SYNC
@@ -2406,7 +2432,9 @@ int AirPort_RTW89::nativeAwdlSyncRequest(bool isSet,int number,void *data)
         auto *d=static_cast<apple80211_awdl_sync_enabled *>(data);
         if (isSet) {
             if (d->enabled>1) return kIOReturnBadArgument;
-            return (-rtw89_glue_awdl_sync_enable(d->enabled!=0));
+            const int erc=rtw89_glue_awdl_sync_enable(d->enabled!=0);
+            owlyPublishAWDLSync(this);
+            return -erc;
         }
         struct rtw89_glue_awdl_sync_status st={};
         int rc=rtw89_glue_awdl_sync_status(&st);
@@ -2414,29 +2442,18 @@ int AirPort_RTW89::nativeAwdlSyncRequest(bool isSet,int number,void *data)
         bzero(d,sizeof(*d)); d->version=APPLE80211_VERSION;
         /* Keep the configured session enabled across a connected scan. */
         d->enabled=st.enabled ? 1u : 0u;
-        setProperty("OwlySoftwareAWDLEnabled",st.enabled);
-        setProperty("OwlySoftwareAWDLScanPaused",st.scan_paused);
-        setProperty("OwlySoftwareAWDLActive",st.active);
-        setProperty("OwlySoftwareAWDLTemplate",st.has_template);
-        setProperty("OwlySoftwareAWDLRequested",st.requested);
-        setProperty("OwlySoftwareAWDLHandoffs",st.handed_off,64);
-        setProperty("OwlySoftwareAWDLFailures",st.failed,64);
-#if defined(OWLY_NATIVE_PEER_DATA) && OWLY_NATIVE_PEER_DATA
-        setProperty("OwlyNativeMIHandoffs",st.native_mi_handed_off,64);
-#endif
-        setProperty("OwlyNativeConfigMask",st.config_mask,32);
-        setProperty("OwlyNativeConfigMasterChannel",st.master_channel,32);
-        setProperty("OwlyNativeConfigSyncRole",st.sync_role,32);
-        setProperty("OwlyNativeConfigPSFPeriodMS",st.psf_period_ms,32);
-        setProperty("OwlyNativeConfigRSSIDrops",st.rejected_rssi,64);
+        owlyPublishAWDLSync(this);
         return kIOReturnSuccess;
     }
     if (number==APPLE80211_IOC_AWDL_SYNC_FRAME_TEMPLATE) {
         static_assert(sizeof(apple80211_awdl_sync_frame_template)==16,"SET151 ABI");
         if (!isSet) return kIOReturnUnsupported;
         auto *d=static_cast<apple80211_awdl_sync_frame_template *>(data);
-        if (!d->payload_len && !d->payload)
-            return (-rtw89_glue_awdl_sync_template(nullptr,0));
+        if (!d->payload_len && !d->payload) {
+            const int trc=rtw89_glue_awdl_sync_template(nullptr,0);
+            owlyPublishAWDLSync(this);
+            return -trc;
+        }
         if (!d->payload || !d->payload_len || d->payload_len>1826)
             return kIOReturnBadArgument;
         /* Same trusted in-kernel pointer contract as the Apple family/upstream
@@ -2447,7 +2464,9 @@ int AirPort_RTW89::nativeAwdlSyncRequest(bool isSet,int number,void *data)
         Scratch snapshot(d->payload_len);
         if (!snapshot.p) return kIOReturnNoMemory;
         memcpy(snapshot.p,d->payload,d->payload_len);
-        return -rtw89_glue_awdl_sync_template(snapshot.bytes(),d->payload_len);
+        const int trc=rtw89_glue_awdl_sync_template(snapshot.bytes(),d->payload_len);
+        owlyPublishAWDLSync(this);
+        return -trc;
     }
     if (number==APPLE80211_IOC_AWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE) {
         static_assert(sizeof(owly_cfg_sequence)==400,"GET129 Legacy ABI");
