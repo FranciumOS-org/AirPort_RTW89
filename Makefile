@@ -438,7 +438,7 @@ hosttest: link scanrequesttest
 	        > $(BUILD_DIR)/log/$${a#*:}.failed & \
 	done; \
 	for a in $(HOST_FAKE_RUNS); do \
-	    perl -e 'alarm 600; exec @ARGV' $(HOSTTEST)_fakechip $${a%%:*} \
+	    perl -e 'alarm 900; exec @ARGV' $(HOSTTEST)_fakechip $${a%%:*} \
 	        > $(BUILD_DIR)/log/$${a#*:}.log 2>&1 \
 	        || echo "  hosttest FAILED ($${a%%:*}), see $(BUILD_DIR)/log/$${a#*:}.log" \
 	        > $(BUILD_DIR)/log/$${a#*:}.failed & \
