@@ -534,7 +534,7 @@ enum owly_link_ipv6_result owly_link_admit_ipv6(
     struct owly_link_peer *p=find(s,src);
     if(!s->active || !now || current-now>OWLY_LINK_PEER_TTL_US)
         result=OWLY_LINK_IPV6_INACTIVE;
-    else if(!(dst[0]&1u) && (!s->sync_enabled || s->tx_paused))
+    else if(!(dst[0]&1u) && !s->sync_enabled)
         result=OWLY_LINK_IPV6_INACTIVE;
     else if(!p || !fresh(p,current))
         result=OWLY_LINK_IPV6_NO_PEER;

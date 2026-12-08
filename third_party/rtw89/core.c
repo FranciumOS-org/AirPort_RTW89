@@ -1312,7 +1312,9 @@ static void rtw89_core_tx_update_awdl_port(struct rtw89_dev *rtwdev,
 	/* The native radio submitter allocates a shared software sequence.
 	 * The default management path would replace it using a separate
 	 * hardware counter, colliding with non-QoS data from this same MAC. */
-	if (rtwdev->chip->chip_id == RTL8852B && tx_req->vif && tx_req->vif->p2p &&
+	if ((rtwdev->chip->chip_id == RTL8852B ||
+	     rtwdev->chip->chip_id == RTL8852BT) &&
+	    tx_req->vif && tx_req->vif->p2p &&
 	    (info->flags & IEEE80211_TX_CTL_INJECTED) &&
 	    (info->flags & IEEE80211_TX_INTFL_DONT_ENCRYPT) && skb->len >= 24 &&
 	    (frame[0] == 0xd0 || frame[0] == IEEE80211_FTYPE_DATA) &&
@@ -1323,7 +1325,9 @@ static void rtw89_core_tx_update_awdl_port(struct rtw89_dev *rtwdev,
 		desc_info->hw_seq_mode = 0;
 	}
 
-	if (rtwdev->chip->chip_id != RTL8852B || !tx_req->vif || !tx_req->vif->p2p ||
+	if ((rtwdev->chip->chip_id != RTL8852B &&
+	     rtwdev->chip->chip_id != RTL8852BT) ||
+	    !tx_req->vif || !tx_req->vif->p2p ||
 	    tx_req->sta || tx_req->tx_type != RTW89_CORE_TX_TYPE_DATA ||
 	    !(info->flags & IEEE80211_TX_INTFL_DONT_ENCRYPT) ||
 	    !(info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) ||
@@ -1744,7 +1748,9 @@ static void owly_native_txwd_note(struct rtw89_dev *rtwdev,
 	const struct ieee80211_tx_info *info = IEEE80211_SKB_CB((struct sk_buff *)skb);
 	const u8 *frame = skb->data;
 
-	if (rtwdev->chip->chip_id != RTL8852B || !tx_req->vif || !tx_req->vif->p2p ||
+	if ((rtwdev->chip->chip_id != RTL8852B &&
+	     rtwdev->chip->chip_id != RTL8852BT) ||
+	    !tx_req->vif || !tx_req->vif->p2p ||
 	    !(info->flags & IEEE80211_TX_CTL_INJECTED) || skb->len < 40 ||
 	    frame[0] != 8 || frame[1] || memcmp(frame + 16, bssid, 6))
 		return;
@@ -4670,7 +4676,9 @@ static bool rtw89_core_awdl_data_rx_immediate(const struct rtw89_dev *rtwdev,
 	/* A PHY status report need not accompany an 8852B data frame.
 	 * AWDL unicast uses the known peer and RX channel. Release it
 	 * here; action frames still wait for the measured RSSI. */
-	return rtwdev->chip->chip_id == RTL8852B && !rtwdev->scanning &&
+	return (rtwdev->chip->chip_id == RTL8852B ||
+		rtwdev->chip->chip_id == RTL8852BT) &&
+	       !rtwdev->scanning &&
 	       desc->frame_type == RTW89_RX_TYPE_DATA && skb->len >= 24 &&
 	       (skb->data[0] == 0x08 || skb->data[0] == 0x88) &&
 	       !(skb->data[1] & 0x43) && !(skb->data[4] & 1) &&
