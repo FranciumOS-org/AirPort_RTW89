@@ -16,10 +16,10 @@ Mac's own.
 | RTL8852BE | `B852`, `B85B` | 6 | works |
 | RTL8852AE | `8852`, `A85A` | 6 | works (testers) |
 | RTL8922DE | `892D`, `882D`, `895D` | 7 | works (tester); 6 GHz and Wi-Fi 7 untested |
-| RTL8852BTE | `B520` | 6 | untested |
+| RTL8852BTE | `B520` | 6 | works (tester), including AirDrop |
 | RTL8851BE | `B851` | 6 | untested |
-| RTL8852CE | `C852` | 6E | works (tester) |
-| RTL8922AE | `8922`, `892B` | 7 | untested |
+| RTL8852CE | `C852` | 6E | works (testers), including AirDrop |
+| RTL8922AE | `8922`, `892B` | 7 | works (testers); 6 GHz tested |
 
 USB versions of these cards are not supported.
 
@@ -32,10 +32,10 @@ USB versions of these cards are not supported.
   prefers a network's 5 GHz side when its signal is good.
 - **6 GHz and Wi-Fi 7** on the cards that have them (new, untested on hardware).
 - Wi-Fi menu, saved networks, scanning, restart and shutdown.
-- **AirDrop, both ways, and Handoff** (new in 0.7.0, on by default), with
-  RTLAirLink's AWDL. Working on an RTL8852BE on macOS Tahoe 26.7.3: the iPhone
-  lists the Mac, transfers go both ways, and Handoff works. While joined to a
-  network on another channel, the card visits AirDrop's channel (6, 44 or
+- **AirDrop, both ways, and Handoff** (on by default), with RTLAirLink's AWDL.
+  Working on RTL8852BE, RTL8852BTE, and RTL8852CE on macOS Tahoe 26.7.x: the
+  iPhone lists the Mac, transfers go both ways, and Handoff works. While joined
+  to a network on another channel, the card visits AirDrop's channel (6, 44 or
   149) in between. Not on the RTL8851BE or RTL8852AE, which have no channel
   contexts for it. `-owlyeb1off` turns it off.
 - **BroadTek.kext comes with it and is needed for AirDrop from an iPhone and
@@ -138,8 +138,17 @@ AirDrop bridge). By hand: copy it to `EFI/OC/Kexts`, add it to
 ## Troubleshooting
 
 - **macOS does not start:** boot from your backup USB stick, then remove the
-  kexts or restore `config.plist.pre-airport-rtw89`.
+  kexts or restore `config.plist.pre-airport-rtw89`. On macOS Tahoe 26.7.3
+  (`25G342`), if the machine hangs at `boot-uuid-media` or hard-resets early
+  with the legacy `IOSkywalkFamily` stack, also block
+  `com.apple.driver.AppleSkywalkAVB` and `com.apple.driver.AppleEthernetRL` in
+  `Kernel -> Block`.
+- **Sequoia 15 AirDrop bridge:** `OwlyAirLinkBridge.kext` requires Lilu >= 1.7.3
+  and `-lilubetaall` in `boot-args` on macOS Sequoia 15.
 - **WPA3 causes trouble:** add the boot-arg `-rtw89nowpa3`.
+- **Bluetooth/Wi-Fi coexistence:** on combo cards, coex treats a silent
+  Bluetooth scoreboard as Bluetooth on so BLE Continuity/AirDrop adverts share
+  the antenna. Add `-rtw89btstrict` to restore the Linux behaviour.
 - **AirDrop does not list the other Mac/iPhone, or `OwlyEB1FrontendVerified`
   is `No`:** the `OwlyAirLinkBridge.kext` in EFI is probably from a different
   build than the front. `ioreg -l -w0 | grep OwlyEB1Frontend` shows
