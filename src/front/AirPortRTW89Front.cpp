@@ -95,6 +95,10 @@ static volatile SInt32 gOwlyG09Request94 = 0;
 #ifndef OWLY_GATE14_REQ94_VERSION
 #define OWLY_GATE14_REQ94_VERSION 0U
 #endif
+/* measured: Tahoe 26.7.3 (25G342) sends 0, Tahoe 26.7.1 (25G241) sends 1 */
+#ifndef OWLY_GATE14_REQ94_VERSION_ALT
+#define OWLY_GATE14_REQ94_VERSION_ALT 1U
+#endif
 #if OWLY_GATE14_REAL_VIF
 #ifndef RTW89_AWDL_NATIVE_FRONT_OBSERVE
 #define RTW89_AWDL_NATIVE_FRONT_OBSERVE 1
@@ -1227,7 +1231,7 @@ SInt32 AirPortRTW89Front::owlyRequestAWDLCreate(unsigned int type, void *data)
     if (type != SIOCSA80211 || !data || !_owlyVifLock)
         return kIOReturnBadArgument;
     OwlyM2CreateRequest *req = static_cast<OwlyM2CreateRequest *>(data);
-    if (req->version != OWLY_GATE14_REQ94_VERSION ||
+    if ((req->version != OWLY_GATE14_REQ94_VERSION && req->version != OWLY_GATE14_REQ94_VERSION_ALT) ||
         req->role != RTW89_FRONT_ROLE_AIRLINK_OBSERVED)
         return kIOReturnUnsupported;
     bool nonzero = false;
@@ -1411,7 +1415,8 @@ SInt32 AirPortRTW89Front::owlyRequestAWDLDelete(unsigned int type, void *data)
     if (type != SIOCSA80211 || !data || !_owlyVifLock)
         return kIOReturnBadArgument;
     OwlyM2DeleteRequest *req = static_cast<OwlyM2DeleteRequest *>(data);
-    if (req->version != OWLY_GATE14_REQ94_VERSION) return kIOReturnBadArgument;
+    if (req->version != OWLY_GATE14_REQ94_VERSION && req->version != OWLY_GATE14_REQ94_VERSION_ALT)
+        return kIOReturnBadArgument;
     IOLockLock(_owlyVifLock);
     if (_owlyAWDLStopping || _owlyAWDLRequestBusy || !_owlyAttachedAWDL
 #if defined(OWLY_AWDL_SERVICE_LIFECYCLE) && OWLY_AWDL_SERVICE_LIFECYCLE
