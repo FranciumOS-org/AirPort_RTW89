@@ -401,14 +401,20 @@ saetest:
 	    || { grep -E 'error' $(BUILD_DIR)/log/sae_test_build.log >&2; exit 1; }
 	$(call hostrun,$(SAETEST),,sae_test)
 
-.PHONY: scanrequesttest
+.PHONY: scanrequesttest driveravailtest
 scanrequesttest:
 	@mkdir -p $(BUILD_DIR)/out
 	@$(CXX) -isysroot $(SDK) -std=c++11 -D__IO80211_TARGET=__MAC_13_0 -idirafter $(MKSDK)/Headers \
 	    tools/hosttest/scan_request_test.cpp -o $(BUILD_DIR)/out/scan_request_test
 	@$(BUILD_DIR)/out/scan_request_test
 
-hosttest: link scanrequesttest
+driveravailtest:
+	@mkdir -p $(BUILD_DIR)/out
+	@$(CXX) -isysroot $(SDK) -std=gnu++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -I$(KEXT_SRC) tools/hosttest/driver_avail_test.cpp -o $(BUILD_DIR)/out/driver_avail_test
+	@ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/out/driver_avail_test
+
+hosttest: link scanrequesttest driveravailtest
 	@cc -c -O1 -g -Wall -o $(BUILD_DIR)/out/host_kernel.o tools/hosttest/host_kernel.c
 	@cc -c -O1 -g -Wall -DOWLY_NATIVE_PEER_DATA=$(OWLY_NATIVE_PEER_DATA) -I$(COMPAT89_DIR) -o $(BUILD_DIR)/out/host_main.o tools/hosttest/host_main.c
 	@$(CC) $(DRIVER_CFLAGS) -MF /dev/null -c tools/hosttest/selftest.c -o $(BUILD_DIR)/out/selftest.o 2> $(BUILD_DIR)/log/hosttest_selftest.log \
@@ -571,7 +577,7 @@ HOSTTEST_STAMP := $(BUILD_DIR)/out/hosttest.passed
 endif
 $(HOSTTEST_STAMP): $(ALL_OBJS) $(wildcard tools/hosttest/*.c tools/hosttest/*.cpp) $(SAE_SRCS) \
                    $(COMPAT89_DIR)/rtw89_crypto.c $(COMPAT89_DIR)/rtw89_tkip.c \
-                   $(KEXT_SRC)/rtw89_scan_ioctl.hpp Makefile
+                   $(KEXT_SRC)/rtw89_scan_ioctl.hpp $(KEXT_SRC)/rtw89_driver_avail.hpp Makefile
 	@rm -f $@
 	@$(MAKE) --no-print-directory hosttest
 	@touch $@
