@@ -11,6 +11,7 @@
  */
 #include "AirPortRTW89.hpp"
 #include "rtw89_chips.h"
+#include "rtw89_driver_avail.hpp"
 #include "rtw89_scan_ioctl.hpp"
 #include "../rtw89_release.h"
 
@@ -53,6 +54,8 @@ struct AirPort_RTW89::NativeState {
     uint32_t authLower = APPLE80211_AUTHTYPE_OPEN;
     uint32_t authUpper = APPLE80211_AUTHTYPE_NONE;
     uint8_t countryCode[APPLE80211_MAX_CC_LEN] = { 'Z', 'Z', 0 };
+    uint32_t driverAvailCapsPosts = 0;  /* CARD_CAPABILITIES-triggered 0x37 posts since connect/wake */
+    uint64_t lastDriverAvailPost = 0;   /* uptime (ns) of last CARD_CAPABILITIES-triggered 0x37 post */
     uint32_t powerSave = APPLE80211_POWERSAVE_MODE_DISABLED;
     uint8_t rsnIe[64] = {};             /* set by IO80211 for the next join */
     uint8_t rsnIeLen = 0;
@@ -422,7 +425,12 @@ static bool assocLooksValid(const struct apple80211_assoc_data *d)
 /*  Coming and going                                                    */
 /* ------------------------------------------------------------------ */
 
-enum { kNativeEventLink = 1, kNativeEventScanDone = 2, kNativeEventScanAborted = 4 };
+enum {
+    kNativeEventLink = 1,
+    kNativeEventScanDone = 2,
+    kNativeEventScanAborted = 4,
+    kNativeEventDriverAvailable = 8,
+};
 
 void AirPort_RTW89::nativeEventsCall(thread_call_param_t self, thread_call_param_t)
 {
@@ -453,6 +461,8 @@ void AirPort_RTW89::nativeEvents()
     if (!_native || !_ns)
         return;
 
+    if ((events & kNativeEventDriverAvailable) && !_halting && !_asleep)
+        nativeDriverAvailable(true);
     if (events & (kNativeEventScanDone | kNativeEventScanAborted)) {
         UInt32 result = events & kNativeEventScanAborted ? 1 : 0;
 
@@ -475,8 +485,37 @@ void AirPort_RTW89::nativePost(unsigned int msg, void *data, size_t len)
         _ns->front.post_message(_ns->front.ctx, msg, data, len);
 }
 
+void AirPort_RTW89::nativeDriverAvailable(bool available)
+{
+    if (!_native || !_ns || _nativeClosing)
+        return;
+    Scratch buf(sizeof(Rtw89DriverAvailableEvent));
+    Rtw89DriverAvailableEvent *ev = reinterpret_cast<Rtw89DriverAvailableEvent *>(buf.p);
+
+    if (!ev)
+        return;
+    rtw89InitDriverAvailableEvent(ev, available,
+                                  available ? "AirPort_RTW89 ready" : "AirPort_RTW89 unavailable");
+    nativePost(APPLE80211_M_DRIVER_AVAILABLE, ev, sizeof(*ev));
+}
+
+void AirPort_RTW89::nativeNotifyDriverAvailable()
+{
+    nativeNotify(kNativeEventDriverAvailable);
+}
+
 void AirPort_RTW89::nativePowerChanged()
 {
+    if (_ns) {
+        /* Clear pre-sleep scan throttling so macOS reconnects immediately
+         * after S3 resume instead of waiting for a stale scan gap. */
+        _ns->scanInProgress = false;
+        _ns->scanBootstrapTried = false;
+        _ns->lastConnectedScan = 0;
+        _ns->scanAskedAt = 0;
+        _ns->driverAvailCapsPosts = 0;
+        _ns->lastDriverAvailPost = 0;
+    }
     nativePost(APPLE80211_M_POWER_CHANGED);
 }
 
@@ -834,12 +873,20 @@ int AirPort_RTW89::backEnable(void *ctx, bool on)
     int ret = 0;
 
     IOLockLock(me->_commandLock);
-    if (on)
-        ret = me->radioUp();
-    else
+    if (on) {
+        if (me->_halting)
+            ret = -100;
+        else if (me->_asleep)
+            ret = -101;
+        else if (!me->_wokeRadioOff)
+            ret = me->radioUp();
+    } else {
         rtw89_glue_down();
+    }
     IOLockUnlock(me->_commandLock);
     LOG("interface %s: %d", on ? "enabled" : "disabled", ret);
+    if (on && ret == 0)
+        me->nativeNotifyDriverAvailable();
     return ret;
 }
 
@@ -910,7 +957,18 @@ bool AirPort_RTW89::backVifEvent(void *ctx, void *vif, uint32_t role, uint32_t e
 
 void AirPort_RTW89::backPower(void *ctx, bool on)
 {
-    /* sleep and wake: not handled yet */
+    AirPort_RTW89 *me = static_cast<AirPort_RTW89 *>(ctx);
+
+    /*
+     * IOKit powers IOPCIDevice and AirPortRTW89Front back on before
+     * broadcasting kIOMessageSystemHasPoweredOn, and IOEthernetInterface
+     * immediately calls AirPortRTW89Front::enable() in
+     * controllerDidChangePowerState(). Waking the radio here (once IOPCIDevice
+     * is back in D0) ensures enable() succeeds and IFF_RUNNING is restored
+     * instead of failing with -101 while _asleep is still set.
+     */
+    if (on && me)
+        me->wakeRadio();
 }
 
 uint32_t AirPort_RTW89::backOutput(void *ctx, mbuf_t m)
@@ -2041,6 +2099,25 @@ int AirPort_RTW89::nativeRequest(bool isSet, int number, void *data)
          */
         if (advertiseWPA3())
             d->capabilities[6] |= 0x01;
+        /*
+         * When enX attaches after airportd has already launched, airportd's
+         * interfaceAdded() initializes node->isDriverAvailable = false, subscribes
+         * to APPLE80211_M_DRIVER_AVAILABLE (0x37), links the node, and immediately
+         * reads CARD_CAPABILITIES. Scheduling 0x37 asynchronously here guarantees
+         * airportd receives availability even if our boot-time post fired before
+         * interfaceAdded() subscribed, preventing persistent error 37
+         * ("driver not available") on auto-join and wake.
+         */
+        if (_probed && !_asleep && !_halting) {
+            uint64_t now = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+            if (rtw89ShouldAnnounceDriverAvailOnCaps(_ns->driverAvailCapsPosts,
+                                                     _ns->lastDriverAvailPost, now)) {
+                _ns->driverAvailCapsPosts++;
+                _ns->lastDriverAvailPost = now;
+                nativeNotifyDriverAvailable();
+            }
+        }
         return kIOReturnSuccess;
     }
     case APPLE80211_IOC_POWER: {
@@ -2055,15 +2132,19 @@ int AirPort_RTW89::nativeRequest(bool isSet, int number, void *data)
             if (d->power_state[0] != APPLE80211_POWER_ON && d->power_state[0] != APPLE80211_POWER_OFF)
                 return kIOReturnUnsupported;
             IOLockLock(_commandLock);
-            if (d->power_state[0] == APPLE80211_POWER_ON)
+            if (d->power_state[0] == APPLE80211_POWER_ON) {
+                _wokeRadioOff = false;
                 ret = radioUp();
-            else
+            } else {
                 rtw89_glue_down();
+            }
             IOLockUnlock(_commandLock);
             LOG("Wi-Fi turned %s by macOS: %d", d->power_state[0] == APPLE80211_POWER_ON ? "on" : "off",
                 ret);
             if (ret)
                 return kIOReturnError;
+            if (d->power_state[0] == APPLE80211_POWER_ON)
+                nativeDriverAvailable(true);
             nativePost(APPLE80211_M_POWER_CHANGED, nullptr, 0);
             return kIOReturnSuccess;
         }
