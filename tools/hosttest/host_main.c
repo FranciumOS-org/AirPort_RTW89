@@ -2736,6 +2736,7 @@ static int test_probed_device(void)
         rtw89_glue_down();
         failures += test_radio_after_down();
         EXPECT(!rtw89_glue_is_up() && !rtw89_glue_scanning());
+        EXPECT(rtw89_glue_scan_results(bss, 4) == 0);
         printf("== radio down\n");
 
         /* Sleep and wake: down while it was in use, then up again on the

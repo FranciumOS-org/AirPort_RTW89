@@ -3978,6 +3978,12 @@ void rtw89_glue_down(void)
 
     mutex_lock(&glue.cmd_lock);
     glue_down_locked();
+    /* Clear scan cache on explicit power-off / sleep (but not inside
+     * glue_down_locked(), which rtw89_glue_set_mac() invokes right before a
+     * Private Wi-Fi Address join). */
+    spin_lock(&glue.bss_lock);
+    glue.n_bss = 0;
+    spin_unlock(&glue.bss_lock);
     mutex_unlock(&glue.cmd_lock);
 #if defined(OWLY_NATIVE_PEER_DATA) && OWLY_NATIVE_PEER_DATA
     owly_peer_drain_rx(); /* callbacks can re-enter cmd/wiphy */

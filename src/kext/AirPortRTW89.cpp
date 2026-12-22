@@ -457,18 +457,7 @@ bool AirPort_RTW89::start(IOService *provider)
     _pciOpen = true;
 
     /* A device nobody has driven yet may have been left in D3. */
-    IOByteCount pmCap = 0;
-    if (_pci->extendedFindPCICapability(kIOPCIPowerManagementCapability, &pmCap) && pmCap) {
-        UInt16 pmcsr = _pci->extendedConfigRead16(pmCap + 4);
-        if (pmcsr & 0x3) {
-            LOG("device was in D%u, moving it to D0", pmcsr & 0x3);
-            _pci->extendedConfigWrite16(pmCap + 4, pmcsr & ~0x3);
-            IOSleep(20);
-        }
-    }
-
-    _pci->setMemoryEnable(true);
-    _pci->setBusMasterEnable(true);
+    ensurePciReady();
 
     /* rtw89 keeps its registers in BAR 2. */
     _mmio = _pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
@@ -531,6 +520,8 @@ bool AirPort_RTW89::start(IOService *provider)
 
         if (up)
             LOG("could not start the radio: %d", up);
+        else
+            nativeNotifyDriverAvailable();
         publishLink();
     } else if (!setupInterface()) {
         LOG("could not create the network interface");
@@ -799,11 +790,13 @@ IOReturn AirPort_RTW89::setProperties(OSObject *properties)
         result = kIOReturnNotReady;
     } else if (command->isEqualTo("up")) {
         LOG("radio up");
+        _wokeRadioOff = false;
         ret = radioUp();
     } else if (command->isEqualTo("down")) {
         LOG("radio down");
         rtw89_glue_down();
     } else if (command->isEqualTo("scan")) {
+        _wokeRadioOff = false;
         ret = radioUp();
         if (!ret)
             ret = rtw89_glue_scan();
@@ -871,7 +864,8 @@ IOReturn AirPort_RTW89::powerEvent(void *target, void *refCon, UInt32 messageTyp
         me->sleepRadio();
         return kIOReturnSuccess;
     }
-    if (messageType == kIOMessageSystemHasPoweredOn) {
+    if (messageType == kIOMessageSystemHasPoweredOn ||
+        messageType == kIOMessageSystemWillNotSleep) {
         me->wakeRadio();
         return kIOReturnSuccess;
     }
@@ -887,42 +881,78 @@ IOReturn AirPort_RTW89::powerEvent(void *target, void *refCon, UInt32 messageTyp
     return kIOReturnSuccess;
 }
 
+void AirPort_RTW89::ensurePciReady()
+{
+    if (!_pci)
+        return;
+    IOByteCount pmCap = 0;
+    if (_pci->extendedFindPCICapability(kIOPCIPowerManagementCapability, &pmCap) && pmCap) {
+        UInt16 pmcsr = _pci->extendedConfigRead16(pmCap + 4);
+        if (pmcsr & 0x3) {
+            LOG("device was in D%u, moving it to D0", pmcsr & 0x3);
+            _pci->extendedConfigWrite16(pmCap + 4, pmcsr & ~0x3);
+            IOSleep(20);
+        }
+    }
+    _pci->setMemoryEnable(true);
+    _pci->setBusMasterEnable(true);
+}
+
 void AirPort_RTW89::sleepRadio()
 {
+    bool wasUp = false;
+
     IOLockLock(_commandLock);
+    if (_asleep) {
+        IOLockUnlock(_commandLock);
+        return;
+    }
     /* from here on a request from macOS cannot bring the radio up */
     _asleep = true;
     _upBeforeSleep = _probed && rtw89_glue_is_up();
-    if (_upBeforeSleep)
+    wasUp = _upBeforeSleep;
+    if (wasUp)
         rtw89_glue_down();
     IOLockUnlock(_commandLock);
-    if (_upBeforeSleep)
+    if (wasUp)
         publishLink();
-    LOG("going to sleep: radio %s", _upBeforeSleep ? "off" : "was already off");
+    LOG("going to sleep: radio %s", wasUp ? "off" : "was already off");
 }
 
 void AirPort_RTW89::wakeRadio()
 {
     uint64_t start, end;
     int ret = 0;
+    bool bringUp = false;
 
-    if (!_asleep)
-        return;
     clock_get_uptime(&start);
     IOLockLock(_commandLock);
+    if (!_asleep) {
+        IOLockUnlock(_commandLock);
+        return;
+    }
     _asleep = false;
-    if (_upBeforeSleep)
+    bringUp = _upBeforeSleep;
+    _wokeRadioOff = !bringUp;
+    if (bringUp) {
+        ensurePciReady();
         ret = radioUp();
+    }
     IOLockUnlock(_commandLock);
     clock_get_uptime(&end);
     absolutetime_to_nanoseconds(end - start, &end);
-    if (!_upBeforeSleep) {
+    if (!bringUp) {
         LOG("awake: radio stays off");
+        if (_native)
+            nativeDriverAvailable(true);
         return;
     }
     LOG("awake: radio on: %d (%llu ms)", ret, end / 1000000ULL);
-    if (_native)
+    if (_native) {
+        if (ret == 0)
+            nativeDriverAvailable(true);
         nativePowerChanged();
+    }
 }
 
 void AirPort_RTW89::teardown()

@@ -99,6 +99,9 @@ private:
     void nativeEvents();
     static void nativeEventsCall(thread_call_param_t self, thread_call_param_t);
     void nativePost(unsigned int msg, void *data = nullptr, size_t len = 0);
+    /* Tell airportd the driver is available so auto-join never stalls on error 37 */
+    void nativeDriverAvailable(bool available);
+    void nativeNotifyDriverAvailable();
     /* macOS asks again whether the radio is on */
     void nativePowerChanged();
     static bool frontExpected();
@@ -147,6 +150,7 @@ private:
                      uint8_t channel=0,int8_t rssi=0,uint64_t received_us=0);
 #endif
     static void backPower(void *ctx, bool on);
+    void ensurePciReady();
     /* The radio on, unless the machine is going down or asleep. */
     int radioUp() { return _halting ? -100 : _asleep ? -101 : rtw89_glue_up(); }
     static IOReturn powerEvent(void *target, void *refCon, UInt32 messageType,
@@ -156,10 +160,12 @@ private:
 
     IONotifier *_powerNotifier = nullptr;
     volatile bool _halting = false;
-    /* between kIOMessageSystemWillSleep and kIOMessageSystemHasPoweredOn */
+    /* between kIOMessageSystemWillSleep and device/system wake */
     volatile bool _asleep = false;
     /* the radio was up when the machine went to sleep */
     bool _upBeforeSleep = false;
+    /* woke from sleep with Wi-Fi intentionally off; do not power on in backEnable */
+    bool _wokeRadioOff = false;
 
     bool _native = false;
     /* Link changes and finished scans reach IO80211 from a thread of their
