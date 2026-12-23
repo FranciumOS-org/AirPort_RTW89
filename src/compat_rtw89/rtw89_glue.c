@@ -4316,8 +4316,10 @@ static void glue_copy_entry(const struct rtw89_glue_bss_entry *e, struct rtw89_g
 {
     size_t n = min_t(size_t, e->ies_len, ies_max);
 
-    if (out)
+    if (out) {
         *out = e->pub;
+        out->age_ms = jiffies_to_msecs(jiffies - e->last_seen);
+    }
     if (ies && n)
         memcpy(ies, e->ies, n);
     if (ies_len)
