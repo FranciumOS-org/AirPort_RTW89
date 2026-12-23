@@ -1317,12 +1317,20 @@ static void rtw89_core_tx_update_awdl_port(struct rtw89_dev *rtwdev,
 	    tx_req->vif && tx_req->vif->p2p &&
 	    (info->flags & IEEE80211_TX_CTL_INJECTED) &&
 	    (info->flags & IEEE80211_TX_INTFL_DONT_ENCRYPT) && skb->len >= 24 &&
-	    (frame[0] == 0xd0 || frame[0] == IEEE80211_FTYPE_DATA) &&
+	    (frame[0] == 0xd0 || frame[0] == IEEE80211_FTYPE_DATA || frame[0] == 0x88) &&
 	    !(frame[1] & 0x47) && !(frame[22] & 15) &&
 	    !memcmp(frame + 10, link->mac_addr, ETH_ALEN) &&
 	    !memcmp(frame + 16, awdl_bssid, sizeof(awdl_bssid))) {
 		desc_info->hw_ssn_sel = 0;
 		desc_info->hw_seq_mode = 0;
+		/* QoS data under a Block Ack agreement the AWDL glue set up:
+		 * let the MAC aggregate it. rates[1].idx carries the window. */
+		if (frame[0] == 0x88 && (info->flags & IEEE80211_TX_CTL_AMPDU)) {
+			desc_info->agg_en = true;
+			desc_info->ampdu_density = 6;
+			desc_info->ampdu_num = info->control.rates[1].idx > 0 ?
+					       info->control.rates[1].idx : 63;
+		}
 	}
 
 	if ((rtwdev->chip->chip_id != RTL8852B &&

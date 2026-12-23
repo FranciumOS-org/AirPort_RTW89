@@ -23,6 +23,15 @@ static void put32(uint8_t *p, uint32_t v)
 static bool valid_mac(const uint8_t *p)
 { return p && !(p[0]&1u) && (p[0]|p[1]|p[2]|p[3]|p[4]|p[5]); }
 static bool social(uint8_t ch) { return ch==6 || ch==44 || ch==149; }
+/* AWDL can also be bound to the access point's own channel. */
+static bool usable(uint8_t ch) { return social(ch) || (ch>=1 && ch<=13) || (ch>=36 && ch<=161); }
+/* Centre of the 40 MHz pair of a 5 GHz primary, as the legacy pairs name it. */
+static uint8_t centre40(uint8_t ch)
+{
+    if(ch<=14)return ch;
+    const unsigned base=ch>=149 ? 149u : 36u;
+    return (uint8_t)((((ch-base)/4u)&1u) ? ch-2u : ch+2u);
+}
 
 void owly_sync_reset(struct owly_sync *s) { if (s) memset(s,0,sizeof(*s)); }
 
@@ -206,7 +215,7 @@ int owly_sync_mi(struct owly_sync *s, bool automatic, const uint8_t destination[
                  uint8_t channel, uint64_t now)
 {
     if (!s || !destination || !valid_mac(mac) ||
-        (!social(channel) && !(automatic && channel==0)) ||
+        (!usable(channel) && !(automatic && channel==0)) ||
         (valid_mac(s->mac) && memcmp(s->mac,mac,6))) return OWLY_MI_INVALID;
     const bool group=!memcmp(destination,broadcast,6);
     if (!group && (automatic || !valid_mac(destination) || !memcmp(destination,mac,6)))
@@ -239,7 +248,8 @@ int owly_sync_mi(struct owly_sync *s, bool automatic, const uint8_t destination[
         at+=size;
     }
     changed|=kept!=mi->length;
-    if (!automatic && mi->length && channel==s->pending_mi_channel &&
+    if (!automatic && mi->length &&
+        (channel==s->pending_mi_channel || (s->alt_channel && s->pending_mi_channel==s->alt_channel)) &&
         now>=s->pending_mi_us && now-s->pending_mi_us<OWLY_MI_PENDING_US) {
         if (!changed && !memcmp(destination,s->pending_mi_destination,6)) return 0;
         return OWLY_MI_BUSY;
@@ -301,7 +311,7 @@ void owly_sync_reconcile(struct owly_sync *s,bool ready,uint8_t ch,uint64_t now)
 {
     bool can;
     if (!s) return;
-    can=ready && social(ch) && owly_sync_configured(s);
+    can=ready && usable(ch) && owly_sync_configured(s);
     if (!can) { s->active=false; s->due_us=0; return; }
     if (!s->active || s->channel!=ch) {
 #if defined(OWLY_NATIVE_PEER_DATA) && OWLY_NATIVE_PEER_DATA
@@ -333,7 +343,8 @@ int owly_sync_frame(struct owly_sync *s,uint64_t now,uint8_t *f,size_t cap,size_
     bool native_arpa=s->native_arpa;
     bool mif, advance_psf;
 #if defined(OWLY_NATIVE_PEER_DATA) && OWLY_NATIVE_PEER_DATA
-    if (s->pending_mi.length && (s->pending_mi_channel!=s->channel ||
+    if (s->pending_mi.length && ((s->pending_mi_channel!=s->channel &&
+         (!s->alt_channel || s->pending_mi_channel!=s->alt_channel)) ||
         now<s->pending_mi_us || now-s->pending_mi_us>=OWLY_MI_PENDING_US))
         s->pending_mi.length=0;
     const bool mif_due=now>=s->mif_due_us;
@@ -444,19 +455,25 @@ int owly_sync_frame(struct owly_sync *s,uint64_t now,uint8_t *f,size_t cap,size_
     /* The embedded sequence uses the legacy flag/channel pairs from Apple
      * captures. The standalone sequence uses primary and operating class. */
     v[33]=15; v[34]=1; v[35]=0; v[36]=3; v[37]=v[38]=255;
-    const uint8_t legacy_center = s->channel == 6 ? 6 : s->channel + 2;
+    uint8_t slot_channel[16];
+    for (i=0;i<16;i++)
+        slot_channel[i]=s->seq_set ? s->seq_channels[i] :
+                        (advertised_slots & (1u << i)) ? s->channel : 0;
+    /* iOS drops the whole frame when the first entry names no channel. */
+    if (!slot_channel[0])
+        slot_channel[0]=s->channel;
     for (i=0;i<16;i++) {
-        if (!(advertised_slots & (1u << i))) continue;
-        v[39+2*i]=s->channel==6 ? 0x2b : 0x1d;
-        v[40+2*i]=legacy_center;
+        if (!slot_channel[i]) continue;
+        v[39+2*i]=slot_channel[i]<=14 ? 0x2b : 0x1d;
+        v[40+2*i]=centre40(slot_channel[i]);
     }
     pos=40u+3u+SYNC_PARAMS_WIRE_LEN;
     f[pos]=18; put16(f+pos+1,CHANNEL_SEQUENCE_WIRE_LEN); v=f+pos+3;
     v[0]=15; v[1]=3; v[2]=0; v[3]=3; v[4]=v[5]=255;
     for (i=0;i<16;i++) {
-        if (!(advertised_slots & (1u << i))) continue;
-        v[6+2*i]=s->channel;
-        v[7+2*i]=s->channel==6 ? 0x51 : 0x80;
+        if (!slot_channel[i]) continue;
+        v[6+2*i]=slot_channel[i];
+        v[7+2*i]=slot_channel[i]<=14 ? 0x51 : 0x80;
     }
     pos+=3u+CHANNEL_SEQUENCE_WIRE_LEN;
     memcpy(f+pos,template_bytes,template_len);
@@ -499,7 +516,7 @@ int owly_sync_frame(struct owly_sync *s,uint64_t now,uint8_t *f,size_t cap,size_
              * Optional fields precede this map according to the flags. */
             const uint16_t flags=le16(v);
             const size_t map=2u+((flags&0x100u) ? 3u : 0u);
-            if((flags&0x200u) && map+2u<=size)
+            if((flags&0x200u) && map+2u<=size && social(s->channel))
                 put16(v+map,s->channel==6 ? 1u : s->channel==44 ? 2u : 4u);
         }
         at+=3+size;

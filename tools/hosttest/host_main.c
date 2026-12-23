@@ -1521,6 +1521,7 @@ static int test_keep(void)
                 usleep(20 * 1000);
             }
             EXPECT(st.mc_enabled && !st.mc_present);
+            rtw89_glue_owly_knob("idle=1");     /* first: a visit in every sequence */
             base = st.mc_visits;
             EXPECT(rtw89_glue_awdl_service_ready());
             EXPECT(rtw89_glue_awdl_sync_enable(true) == 0);
@@ -1540,6 +1541,19 @@ static int test_keep(void)
                    (unsigned long long)st.mc_max_switch_us);
             EXPECT(st.mc_visits >= base + 2 && st.handed_off > 0 && st.channel == 6);
             EXPECT(st.mc_slots == 0x0101 && !st.failed);
+            EXPECT(sta_tx_test() == 0);
+            EXPECT(link_state() == RTW89_GLUE_LINK_CONNECTED);
+            /* idle=4 (the default): with no peer, 1 sequence in 4. Two rounds of
+             * 4 x 1.05 s hold about 4 visits; idle=1 would make about 16. */
+            rtw89_glue_owly_knob("idle=4");
+            usleep(200 * 1000);
+            rtw89_glue_awdl_sync_status(&st);
+            base = st.mc_visits;
+            usleep(8400 * 1000);
+            rtw89_glue_awdl_sync_status(&st);
+            printf("== multichannel idle=4: visits=%llu in 8.4 s\n",
+                   (unsigned long long)(st.mc_visits - base));
+            EXPECT(st.mc_visits >= base + 2 && st.mc_visits <= base + 7 && !st.failed);
             EXPECT(sta_tx_test() == 0);
             EXPECT(link_state() == RTW89_GLUE_LINK_CONNECTED);
             EXPECT(rtw89_glue_awdl_sync_enable(false) == 0);

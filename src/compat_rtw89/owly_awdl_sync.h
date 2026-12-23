@@ -47,6 +47,10 @@ struct owly_sync {
     uint16_t shared_slots;
     /* Multichannel: slots we are on the social channel; 0 = all. */
     uint16_t presence_slots;
+    /* Two channels in turn: where we are in each slot, advertised as it
+     * is. alt_channel is the one of the two we are not bound to now. */
+    bool seq_set;
+    uint8_t seq_channels[16], alt_channel;
     bool have_master_election;
     uint8_t master_election[24];
 #endif

@@ -438,6 +438,28 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    if (!strcmp(command, "owly")) {
+        /* owly [name=value]: set an AWDL data knob, then print the report */
+        char text[80], *report;
+        CFTypeRef v;
+
+        snprintf(text, sizeof(text), argc >= 3 ? "owly:%s" : "owly", argc >= 3 ? argv[2] : "");
+        kr = send_command(service, text);
+        if (kr != KERN_SUCCESS) {
+            fprintf(stderr, "rtw89ctl: owly failed: 0x%x (run as root)\n", kr);
+            return 1;
+        }
+        v = IORegistryEntryCreateCFProperty(service, CFSTR("RTW89 Owly"), NULL, 0);
+        report = malloc(8192);
+        if (v && report && CFGetTypeID(v) == CFStringGetTypeID() &&
+            CFStringGetCString(v, report, 8192, kCFStringEncodingUTF8))
+            fputs(report, stdout);
+        if (v)
+            CFRelease(v);
+        free(report);
+        return 0;
+    }
+
     if (!strcmp(command, "flush") && argc >= 3 &&
         (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"))) {
         kr = send_command(service, !strcmp(argv[2], "on") ? "flush-on" : "flush-off");

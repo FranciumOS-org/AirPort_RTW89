@@ -37,6 +37,7 @@ struct owly_action_info {
     unsigned char social_mask; /* bit0=6, bit1=44, bit2=149 */
     unsigned char tlv_count;
     unsigned char unknown_tlv_count;
+    unsigned char opclass[16]; /* per slot, 0 when the encoding has none */
 };
 
 static inline unsigned short owly_le16(const unsigned char *p)
@@ -135,6 +136,7 @@ owly_decode_action(const unsigned char *f, size_t len,
                     if (ch == 151u) ch = 149u;
                 }
                 d.channels[i] = ch;
+                d.opclass[i] = v[1] == 3 ? slot[1] : 0;
                 if (ch == 6) d.social_mask |= 1u;
                 if (ch == 44) d.social_mask |= 2u;
                 if (ch == 149) d.social_mask |= 4u;

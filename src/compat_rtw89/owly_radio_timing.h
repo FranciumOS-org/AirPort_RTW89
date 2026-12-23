@@ -13,7 +13,7 @@ static inline bool owly_radio_assign_sequence(struct owly_radio_sequence *s,
                                                uint8_t *f, size_t n)
 {
     static const uint8_t bssid[6]={0,0x25,0,0xff,0x94,0x73};
-    if(!s || !f || n<24 || (f[0]!=8 && f[0]!=0xd0) || (f[1]&0x47) ||
+    if(!s || !f || n<24 || (f[0]!=8 && f[0]!=0x88 && f[0]!=0xd0) || (f[1]&0x47) ||
        (f[22]&15) || (f[10]&1) || !memcmp(f+10,"\0\0\0\0\0\0",6) ||
        memcmp(f+16,bssid,6))return false;
     if(!s->valid || memcmp(s->own,f+10,6)) {

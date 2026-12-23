@@ -21,6 +21,8 @@ struct owly_abi6_rx_context {
     bool standalone_channel; /* an assigned, owned 20 MHz idle context */
     bool aux_present;
     bool scanning;
+    /* AWDL is bound to the access point's own, non-social channel. */
+    bool infra_awdl;
 };
 struct owly_abi6_rx_sinks {
     void *ctx;

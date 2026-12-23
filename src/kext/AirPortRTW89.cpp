@@ -785,6 +785,28 @@ IOReturn AirPort_RTW89::setProperties(OSObject *properties)
         return kIOReturnSuccess;
     }
 
+    if (!strncmp(command->getCStringNoCopy(), "owly", 4)) {
+        const char *c = command->getCStringNoCopy();
+        const size_t max = 4096;
+        char *text = static_cast<char *>(IOMalloc(max + 1));
+        OSString *s;
+
+        if (!text)
+            return kIOReturnNoMemory;
+        IOLockLock(_commandLock);
+        if (c[4] == ':')
+            rtw89_glue_owly_knob(c + 5);
+        text[rtw89_glue_owly_info(text, max)] = 0;
+        IOLockUnlock(_commandLock);
+        s = OSString::withCString(text);
+        IOFree(text, max + 1);
+        if (!s)
+            return kIOReturnNoMemory;
+        setProperty("RTW89 Owly", s);
+        s->release();
+        return kIOReturnSuccess;
+    }
+
     IOLockLock(_commandLock);
     if (!_probed) {
         result = kIOReturnNotReady;
