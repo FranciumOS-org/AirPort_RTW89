@@ -29,7 +29,7 @@ static bool eligible(const struct owly_abi6_rx_context *s)
             return false;
     }
     return s->sta_freq_mhz == 2437u || s->sta_freq_mhz == 5220u ||
-           s->sta_freq_mhz == 5745u;
+           s->sta_freq_mhz == 5745u || s->infra_awdl;
 }
 
 struct owly_abi6_rx_result owly_abi6_demux(

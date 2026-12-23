@@ -83,13 +83,17 @@ unsigned int rtw89_compat_flush_ppdu_rx(struct rtw89_dev *rtwdev)
  * frame's error (the visit still happens; the AP may then send while away).
  */
 int rtw89_compat_owly_visit(struct rtw89_dev *rtwdev, struct rtw89_vif_link *sta_link,
-                            const struct cfg80211_chan_def *social);
+                            const struct cfg80211_chan_def *social, int null_ms);
 int rtw89_compat_owly_visit(struct rtw89_dev *rtwdev, struct rtw89_vif_link *sta_link,
-                            const struct cfg80211_chan_def *social)
+                            const struct cfg80211_chan_def *social, int null_ms)
 {
     struct rtw89_vif *rtwvif = sta_link->rtwvif;
     int ret;
 
+    /* How long to wait for the access point's ACK of the null frame. The
+     * frame goes out either way; a shorter wait is a shorter switch. */
+    if (null_ms < 1 || null_ms > RTW89_ROC_TX_TIMEOUT)
+        null_ms = RTW89_ROC_TX_TIMEOUT;
     lockdep_assert_wiphy(rtwdev->hw->wiphy);
     rtw89_leave_ips_by_hwflags(rtwdev);
     rtw89_leave_lps(rtwdev);
@@ -102,7 +106,7 @@ int rtw89_compat_owly_visit(struct rtw89_dev *rtwdev, struct rtw89_vif_link *sta
 
         rtw89_chanctx_pause(rtwdev, &pause_parm);
         ret = rtw89_core_send_nullfunc(rtwdev, sta_link, true, true,
-                                       RTW89_ROC_TX_TIMEOUT);
+                                       null_ms);
         /* Only the station holds its queues: AWDL frames are written
          * straight to the ring and must go out on the social channel. */
         rtwvif->offchan = true;
@@ -115,11 +119,22 @@ int rtw89_compat_owly_visit(struct rtw89_dev *rtwdev, struct rtw89_vif_link *sta
     rtw89_config_roc_chandef(rtwdev, sta_link, NULL);
     rtw89_chanctx_proceed(rtwdev, NULL);
     ret = rtw89_core_send_nullfunc(rtwdev, sta_link, true, false,
-                                   RTW89_ROC_TX_TIMEOUT);
+                                   null_ms);
     rtwvif->offchan = false;
     rtw89_core_handle_sta_pending_tx(rtwdev, sta_link);
     queue_work(rtwdev->txq_wq, &rtwdev->txq_work);
     rtw89_phy_dig_resume(rtwdev, true);
     return ret;
+}
+/* Free places in the transmit rings the AWDL frames use, after taking back
+ * what the radio has finished. Asked once per send turn, so that a full
+ * ring costs no buffer, no copy and no error line. */
+u32 rtw89_compat_owly_tx_room(struct rtw89_dev *rtwdev)
+{
+    const u32 data = rtw89_hci_check_and_reclaim_tx_resource(rtwdev, RTW89_TXCH_ACH0);
+    const u32 mgmt = rtw89_hci_check_and_reclaim_tx_resource(rtwdev, RTW89_TXCH_CH8);
+    const u32 video = rtw89_hci_check_and_reclaim_tx_resource(rtwdev, RTW89_TXCH_ACH2);
+    const u32 least = data < mgmt ? data : mgmt;
+    return least < video ? least : video;
 }
 #endif

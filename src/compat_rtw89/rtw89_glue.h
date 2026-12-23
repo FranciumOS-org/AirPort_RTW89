@@ -137,6 +137,9 @@ bool rtw89_glue_get_info(struct rtw89_glue_info *info);
 /* Linux's Wi-Fi/Bluetooth coexistence report (debugfs btc_info) into @buf;
  * returns its length, 0 if the driver has not probed. */
 size_t rtw89_glue_coex_info(char *buf, size_t max);
+/* AWDL data rate knobs ("name=value") and a text report of their effect. */
+void rtw89_glue_owly_knob(const char *text);
+size_t rtw89_glue_owly_info(char *buf, size_t max);
 
 /*
  * Radio up/down: what mac80211 does when the first interface is opened.
@@ -194,6 +197,7 @@ struct rtw89_glue_awdl_sync_status {
 };
 int rtw89_glue_awdl_config(bool set, unsigned number, void *data);
 int rtw89_glue_awdl_ht_capability(void *output, size_t capacity);
+int rtw89_glue_awdl_vht_capability(void *output, size_t capacity);
 int rtw89_glue_awdl_sync_template(const uint8_t *bytes, size_t length);
 #if defined(OWLY_NATIVE_PEER_DATA) && OWLY_NATIVE_PEER_DATA
 int rtw89_glue_awdl_mi(bool automatic, const uint8_t destination[6],
