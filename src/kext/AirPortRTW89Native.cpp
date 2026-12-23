@@ -39,6 +39,7 @@ static_assert(sizeof(struct apple80211_scan_result) == 1164, "scan result layout
 struct AirPort_RTW89::NativeState {
     struct rtw89_front_ops front = {};
     struct apple80211_scan_result scanResult = {};
+    uint64_t scanResultTime = 0;        /* when it was heard: mach_continuous_time() in ns */
     unsigned int scanCursor = 0;
     /* the list being read, strongest first: addresses, taken when reading
      * starts (scanCursor 0) */
@@ -254,6 +255,28 @@ static uint32_t channelFlags(unsigned int freq, unsigned int width)
             width >= 40 ? APPLE80211_C_FLAG_40MHZ : APPLE80211_C_FLAG_20MHZ) |
            (freq < 3000 ? APPLE80211_C_FLAG_2GHZ :
             freq < 5925 ? APPLE80211_C_FLAG_5GHZ : kChannelFlag6GHz);
+}
+
+/*
+ * Tahoe reads 2272 bytes per network (we fill in Ventura's 1164) and takes
+ * from 0x8d0 when it was heard, in CLOCK_MONOTONIC_RAW nanoseconds. Left at
+ * zero, every network looked as old as the boot. Auto-join keeps networks
+ * that still offer TKIP for a second pass, which only accepts what was heard
+ * since that pass's own scan began, so it never joined them.
+ *
+ * macOS is told a scan is over before the radio has been through all the
+ * channels (some five seconds) and asks again every 10 to 20 seconds: what
+ * the latest scans heard counts as heard now, anything older has its real age.
+ */
+enum { kHostScanResultLen = 2272, kHostScanResultTime = 0x8d0, kScanFreshMs = 30000 };
+
+static uint64_t scanHeardAt(uint32_t ageMs)
+{
+    uint64_t now;
+    const uint64_t age = ageMs <= kScanFreshMs ? 0 : (uint64_t)ageMs * 1000000ULL;
+
+    absolutetime_to_nanoseconds(mach_continuous_time(), &now);
+    return age < now ? now - age : 1;
 }
 
 /* A network of the scan list in the form IO80211 wants. @fullIes: all of its
@@ -1202,6 +1225,9 @@ int AirPort_RTW89::backIoctl(void *ctx, void *interface, void *vif, void *ifnet,
         if (!out)
             return ENOMEM;
         memcpy(out, result, len < sizeof(*result) ? len : sizeof(*result));
+        if (len == kHostScanResultLen)
+            memcpy(static_cast<uint8_t *>(out) + kHostScanResultTime, &me->_ns->scanResultTime,
+                   sizeof(me->_ns->scanResultTime));
         e = copyout(out, reqData, len);
         IOFree(out, len);
         return e;
@@ -1764,6 +1790,7 @@ int AirPort_RTW89::nativeRequest(bool isSet, int number, void *data)
             /* all elements: without HT/VHT/HE ones macOS takes every network
              * for 802.11a/g */
             fillScanResult(bss, ies, len, beaconInt, &_ns->scanResult, true);
+            _ns->scanResultTime = scanHeardAt(bss.age_ms);
             *out = &_ns->scanResult;
             return kIOReturnSuccess;
         }

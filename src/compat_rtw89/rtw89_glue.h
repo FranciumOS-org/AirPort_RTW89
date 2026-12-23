@@ -240,6 +240,7 @@ struct rtw89_glue_bss {
     uint8_t  mode;              /* 0: 802.11a/b/g, 1: n, 2: ac, 3: ax, 4: be */
     uint16_t width;             /* MHz the AP operates on */
     uint8_t  security;          /* RTW89_GLUE_SEC_* bits; 0: open */
+    uint32_t age_ms;            /* since it was last heard; filled in by find_bss/scan_entry only */
 };
 
 #define RTW89_GLUE_SEC_WEP_WPA1     0x01    /* encrypted, but not RSN: WEP or WPA1 only */
