@@ -1704,8 +1704,34 @@ static void mlme_set_sta_eht_cap(const u8 *ie, u8 ie_len)
     eht_cap->has_eht = true;
 }
 
+/*
+ * Whether the network being joined is an iPhone's or iPad's Personal Hotspot:
+ * it says so in an Apple element (00:17:f2) of type 6.
+ */
+static bool mlme_ap_is_apple_hotspot(void)
+{
+    static const u8 want[] = { 0x00, 0x17, 0xf2, 0x06 };
+    const struct element *elem;
+
+    for_each_element_id(elem, WLAN_EID_VENDOR_SPECIFIC, mlme.bss.ies, mlme.bss.ies_len)
+        if (elem->datalen >= sizeof(want) && !memcmp(elem->data, want, sizeof(want)))
+            return true;
+    return false;
+}
+
 static void mlme_send_assoc(void)
 {
+    /*
+     * The element (type 10) Apple devices put in their association requests.
+     * A hotspot switched on by a Mac's request (Instant Hotspot) runs in a
+     * low-power mode: hidden name, a beacon every 300 TU. On 5 GHz it accepts
+     * an association without this element (status 0, AID 1), but its hostapd
+     * never hears of the station and message 1 of the key handshake never
+     * comes. Sent to Apple hotspots only.
+     */
+    static const u8 apple_device[] = {
+        WLAN_EID_VENDOR_SPECIFIC, 11, 0x00, 0x17, 0xf2, 0x0a, 0x00, 0x01, 0x04, 0, 0, 0, 0,
+    };
     static const u8 wmm_info[] = {
         WLAN_EID_VENDOR_SPECIFIC, 7, 0x00, 0x50, 0xf2, 2, 0, 1, 0,
     };
@@ -1832,6 +1858,8 @@ static void mlme_send_assoc(void)
     if (mlme.eht)
         mlme_put_eht_cap(skb, &he_sent);
 
+    if (mlme_ap_is_apple_hotspot())
+        skb_put_data(skb, apple_device, sizeof(apple_device));
     if (mlme.wmm)
         skb_put_data(skb, wmm_info, sizeof(wmm_info));
 
