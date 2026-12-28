@@ -425,6 +425,11 @@ hosttest: link scanrequesttest driveravailtest
 	@$(CC) $(ARCH) $(MINOS) -o $(HOSTTEST) $(HOST_OBJS) $(LINKED_OBJ) -lz
 	@$(CC) $(ARCH) $(MINOS) -o $(HOSTTEST)_fakechip $(HOST_OBJS) $(BUILD_DIR)/out/fakechip_core.o \
 	    $(filter-out $(BUILD_DIR)/compat_rtw89/rtw89_core_wrap.o,$(ALL_OBJS)) -lz
+	@$(CC) $(DRIVER_CFLAGS) -MF /dev/null -c tools/hosttest/pci_test.c -o $(BUILD_DIR)/out/pci_test.o 2> $(BUILD_DIR)/log/hosttest_pci_test.log \
+	    || { grep -E 'error' $(BUILD_DIR)/log/hosttest_pci_test.log >&2; exit 1; }
+	@$(CC) $(ARCH) $(MINOS) -o $(BUILD_DIR)/out/pci_test $(BUILD_DIR)/out/host_kernel.o $(BUILD_DIR)/out/pci_test.o \
+	    $(filter-out $(BUILD_DIR)/rtw89/pci.o,$(ALL_OBJS)) -lz
+	@$(BUILD_DIR)/out/pci_test
 	@$(CC) $(ARCH) $(MINOS) -c -O1 -g -w $(filter-out -DMBEDTLS%,$(SAE_INC)) tools/hosttest/sae_test.c -o $(BUILD_DIR)/out/sae_test_main.o
 	@$(CC) $(ARCH) $(MINOS) -o $(SAETEST)_kernel $(BUILD_DIR)/out/sae_test_main.o $(SAE_KOBJS) \
 	    $(BUILD_DIR)/fw/rtw89_crypto.o $(BUILD_DIR)/out/host_kernel.o

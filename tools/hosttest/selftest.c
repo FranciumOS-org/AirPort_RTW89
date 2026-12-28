@@ -7,6 +7,9 @@
 #include "rtw89_net80211.h"
 #include "rtw89_crypto.h"
 #include "rtw89_tkip.h"
+#include "core.h"
+#include "fw.h"
+#include "mac.h"
 
 static int failures;
 
@@ -913,6 +916,91 @@ static void test_owly_mc(void) {}
 #endif
 
 
+/* ---- completions (linux/completion.h) ---- */
+
+extern int host_iolocks_live;
+extern void (*host_wakeup_hook)(void *event);
+
+static struct completion *freed;
+
+static void free_when_woken(void *event)
+{
+    if (event == freed)
+        memset(freed, 0, sizeof(*freed));
+}
+
+static void test_completions(void)
+{
+    int before = host_iolocks_live;
+    struct completion *c;
+
+    /* as rtw89 does for every waited frame: allocate, wait, just free */
+    for (int i = 0; i < 100; i++) {
+        c = kzalloc(sizeof(*c), GFP_KERNEL);
+        init_completion(c);
+        CHECK(wait_for_completion_timeout(c, 0) == 0);
+        complete(c);
+        CHECK(completion_done(c));
+        CHECK(wait_for_completion_timeout(c, HZ) == 1);
+        CHECK(!completion_done(c));
+        complete_all(c);
+        wait_for_completion(c);
+        CHECK(completion_done(c));
+        reinit_completion(c);
+        CHECK(!completion_done(c));
+        kfree(c);
+    }
+    CHECK(host_iolocks_live == before);
+
+    /* a waiter that timed out frees it as soon as completion_done() */
+    freed = kzalloc(sizeof(*freed), GFP_KERNEL);
+    host_wakeup_hook = free_when_woken;
+    init_completion(freed);
+    complete(freed);
+    init_completion(freed);
+    complete_all(freed);
+    host_wakeup_hook = NULL;
+    kfree(freed);
+}
+
+/* ---- firmware events (rtw89_fw_c2h_irqsafe) ---- */
+
+/* An MCC reply of 12 bytes whose header says it is `claimed` bytes long;
+ * true if the driver took it. */
+static bool c2h_taken(struct rtw89_dev *rtwdev, u32 claimed)
+{
+    unsigned int cond = RTW89_MCC_WAIT_COND(1, H2C_FUNC_MCC_SYNC);
+    struct rtw89_wait_info *wait = &rtwdev->mcc.wait;
+    struct rtw89_wait_response *resp;
+    struct sk_buff *skb = dev_alloc_skb(64);
+    __le32 *w = skb_put_zero(skb, 12);
+    bool taken;
+
+    rtw89_init_wait(wait);
+    resp = rtw89_wait_for_cond_prep(wait, cond);
+    w[0] = cpu_to_le32(u32_encode_bits(RTW89_C2H_CAT_MAC, RTW89_C2H_HDR_W0_CATEGORY) |
+                       u32_encode_bits(RTW89_MAC_C2H_CLASS_MCC, RTW89_C2H_HDR_W0_CLASS) |
+                       u32_encode_bits(RTW89_MAC_C2H_FUNC_MCC_REQ_ACK, RTW89_C2H_HDR_W0_FUNC));
+    w[1] = cpu_to_le32(claimed);
+    w[2] = cpu_to_le32(1 | H2C_FUNC_MCC_SYNC << 8);
+    rtw89_fw_c2h_irqsafe(rtwdev, skb);
+    taken = atomic_read(&wait->cond) == (int)RTW89_WAIT_COND_IDLE;
+    CHECK(completion_done(&resp->completion) == taken);
+    kfree(resp);
+    return taken;
+}
+
+static void test_c2h_length(void)
+{
+    struct rtw89_dev *rtwdev = kzalloc(sizeof(*rtwdev), GFP_KERNEL);
+
+    set_bit(RTW89_FLAG_RUNNING, rtwdev->flags);
+    CHECK(c2h_taken(rtwdev, 12));
+    CHECK(!c2h_taken(rtwdev, 13));
+    CHECK(!c2h_taken(rtwdev, 0x3fff));
+    kfree(rtwdev);
+}
+
 int rtw89_selftest(void)
 {
     int ret;
@@ -927,6 +1015,8 @@ int rtw89_selftest(void)
     test_cfg80211_helpers();
     test_stack();
     test_owly_mc();
+    test_c2h_length();
+    test_completions();
 
     rtw88_compat_exit();
     return failures;

@@ -174,8 +174,21 @@ static void host_lock_unlock(struct host_lock *l, const char *what)
     }
 }
 
-void *IOLockAlloc(void) { return host_lock_alloc(false); }
-void IOLockFree(void *l) { host_lock_free(l); }
+int host_iolocks_live;                   /* allocated and not freed */
+void (*host_wakeup_hook)(void *event);   /* called by IOLockWakeup() */
+
+void *IOLockAlloc(void)
+{
+    __sync_fetch_and_add(&host_iolocks_live, 1);
+    return host_lock_alloc(false);
+}
+
+void IOLockFree(void *l)
+{
+    __sync_fetch_and_sub(&host_iolocks_live, 1);
+    host_lock_free(l);
+}
+
 void IOLockLock(void *l) { host_lock_lock(l, "IOLock"); }
 void IOLockUnlock(void *l) { host_lock_unlock(l, "IOLock"); }
 int IOLockTryLock(void *l) { return pthread_mutex_trylock(&((struct host_lock *)l)->mutex) == 0; }
@@ -195,8 +208,10 @@ void IOLockWakeup(void *lock, void *event, int one)
 {
     struct host_lock *l = lock;
 
-    (void)event; (void)one;
+    (void)one;
     pthread_cond_broadcast(&l->cond);
+    if (host_wakeup_hook)
+        host_wakeup_hook(event);
 }
 
 void *IORecursiveLockAlloc(void) { return host_lock_alloc(true); }
