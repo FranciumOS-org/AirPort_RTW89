@@ -6,6 +6,23 @@
 #define OWLY_NATIVE_SCAN_GAP_NS 30000000000ull
 #define OWLY_NATIVE_SCAN_CHANNELS 4u
 #define OWLY_NATIVE_DATA_HOLD_US 2000000ull
+/* Whether a scan covers only a slice of its channels: connected, one for which
+ * macOS named neither a network nor channels; with an AWDL peer, any scan. But
+ * not one for a few channels named by number: they are no more than a slice, and
+ * macOS asks for exactly the channel of a hotspot it has just switched on. */
+static inline bool owly_native_scan_sliced(bool connected,bool awdl_peer,bool by_name,
+                                           unsigned int channels_named)
+{
+    if(channels_named && channels_named<=OWLY_NATIVE_SCAN_CHANNELS)return false;
+    return awdl_peer || (connected && !by_name && !channels_named);
+}
+/* The first channel of a slice. The position is kept from one scan to the next,
+ * and this one's list may be shorter: past its end, start at the beginning. */
+static inline unsigned int owly_native_scan_first(bool sliced,unsigned int position,
+                                                  unsigned int channels)
+{
+    return sliced && position<channels ? position : 0;
+}
 /* Cache scan requests during real unicast traffic. When only a fresh peer is
  * present, permit bounded scans so new APs can still be discovered. */
 static inline bool owly_native_scan_cached(bool protected_link,bool data_busy,

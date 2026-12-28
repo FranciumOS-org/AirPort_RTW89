@@ -4141,6 +4141,22 @@ int rtw89_glue_scan_directed(const uint8_t *ssid, size_t ssid_len,
     return ret;
 }
 
+/* Asked for particular channels, only those: macOS knows where the hotspot it
+ * just switched on is, and a scan of one channel costs the link a fraction of a
+ * full sweep. */
+static bool glue_scan_wanted(const struct ieee80211_channel *chan, const u16 *want_freqs,
+                             size_t n_want)
+{
+    size_t w;
+
+    if (!glue_scan_channel(chan))
+        return false;
+    for (w = 0; w < n_want; w++)
+        if (want_freqs[w] == chan->center_freq)
+            return true;
+    return !n_want;
+}
+
 static int glue_scan_locked(const u8 *name, size_t name_len,
                             const u16 *want_freqs, size_t n_want)
 {
@@ -4191,31 +4207,25 @@ static int glue_scan_locked(const u8 *name, size_t name_len,
      * slice is about a second; the whole list comes round every few minutes,
      * as a Mac's own background scans do. Not connected, or looking for one
      * network by name, all of them. A configured AWDL peer uses four-channel
-     * slices even without an AP.
+     * slices even without an AP (owly_native_scan_sliced()).
      */
     {
-        bool slice = (glue.vif->cfg.assoc && !name && !n_want) || awdl_scan;
+        const bool slice = owly_native_scan_sliced(glue.vif->cfg.assoc, awdl_scan, name != NULL,
+                                                   (unsigned int)n_want);
         const unsigned limit=awdl_scan ? OWLY_NATIVE_SCAN_CHANNELS : GLUE_SCAN_SLICE;
-        unsigned int k = 0, taken = 0, from = slice ? glue.scan_slice_pos : 0;
+        unsigned int k = 0, taken = 0, from, total = 0;
 
         for (band = 0; band < NUM_NL80211_BANDS; band++) {
             sband = hw->wiphy->bands[band];
+            for (i = 0; sband && i < sband->n_channels; i++)
+                total += glue_scan_wanted(&sband->channels[i], want_freqs, n_want);
+        }
+        from = owly_native_scan_first(slice, glue.scan_slice_pos, total);
+        for (band = 0; band < NUM_NL80211_BANDS; band++) {
+            sband = hw->wiphy->bands[band];
             for (i = 0; sband && i < sband->n_channels; i++) {
-                if (!glue_scan_channel(&sband->channels[i]))
+                if (!glue_scan_wanted(&sband->channels[i], want_freqs, n_want))
                     continue;
-                /* Asked for particular channels, only those: macOS knows
-                 * where the hotspot it just switched on is, and a scan of
-                 * one channel costs the link a fraction of a full sweep. */
-                if (n_want) {
-                    size_t w;
-                    bool wanted = false;
-
-                    for (w = 0; w < n_want; w++)
-                        if (want_freqs[w] == sband->channels[i].center_freq)
-                            wanted = true;
-                    if (!wanted)
-                        continue;
-                }
                 if (k++ < from)
                     continue;
                 if (slice && taken == limit)

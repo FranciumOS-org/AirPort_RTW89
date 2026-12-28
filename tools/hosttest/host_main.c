@@ -1236,6 +1236,18 @@ static const uint8_t *sta_assoc_ie(uint8_t eid)
     return off + 2 <= ap.assoc_req_len ? ap.assoc_req + off : NULL;
 }
 
+/* Whether the last association request has the element Apple devices send. */
+static bool sta_assoc_apple(void)
+{
+    static const uint8_t want[] = { 221, 11, 0x00, 0x17, 0xf2, 0x0a, 0x00, 0x01, 0x04, 0, 0, 0, 0 };
+    size_t off = 24 + 4;
+
+    for (; off + sizeof(want) <= ap.assoc_req_len; off += 2 + ap.assoc_req[off + 1])
+        if (!memcmp(ap.assoc_req + off, want, sizeof(want)))
+            return true;
+    return false;
+}
+
 /* An extension element of the last association request, from its extension id. */
 static const uint8_t *sta_assoc_ext_ie(uint8_t ext_eid)
 {
@@ -2326,6 +2338,34 @@ static int test_join(void)
     ap5_ies[AP5_RSN_AKM] = 2;
     EXPECT(dual_join("dualban4", -1) == 2437);
     EXPECT(link_state() == RTW89_GLUE_LINK_DOWN);
+
+    /* Only a network that says it is an Apple hotspot, with the element an
+     * iPhone's beacons carry in low-power mode, gets the element of an Apple
+     * device; an Apple element of another type is not enough. */
+    {
+        static const uint8_t hotspot[] = { 221, 10, 0x00, 0x17, 0xf2, 0x06, 0x01, 0x01, 0x03, 0x01, 0, 0 };
+        static const uint8_t other[] = { 221, 10, 0x00, 0x17, 0xf2, 0x05, 0x01, 0x01, 0x03, 0x01, 0, 0 };
+
+        ap_beacon_extra = hotspot;
+        ap_beacon_extra_len = sizeof(hotspot);
+        ap_send_beacon();
+        EXPECT(join_testnet(AP_PASSWORD, 0));
+        EXPECT(wait_link(RTW89_GLUE_LINK_ASSOCIATED));
+        EXPECT(sta_assoc_apple());
+        EXPECT(sta_assoc_ie(45) && sta_assoc_ie(191) && sta_assoc_ie(48));
+        EXPECT(ap_handshake(gtk1, 1) == 0);
+        EXPECT(wait_link(RTW89_GLUE_LINK_CONNECTED));
+        rtw89_glue_leave();
+        ap_beacon_extra = other;
+        ap_send_beacon();
+        EXPECT(join_testnet(AP_PASSWORD, 0));
+        EXPECT(wait_link(RTW89_GLUE_LINK_ASSOCIATED));
+        EXPECT(!sta_assoc_apple());
+        rtw89_glue_leave();
+        EXPECT(link_state() == RTW89_GLUE_LINK_DOWN);
+        ap_beacon_extra = NULL;
+        ap_send_beacon();
+    }
 
     /* the same AP on 160 MHz (channels 36-64, centre 50): this card stays in
      * the 80 MHz half that has the control channel */

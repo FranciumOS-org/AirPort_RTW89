@@ -4,6 +4,7 @@
  * rtw89_cfg80211.c, rtw89_mac80211.c). Compiled like a driver file, linked
  * only into the userspace smoke test, never into the kext.
  */
+#include "owly_native_scan_policy.h"
 #include "rtw89_net80211.h"
 #include "rtw89_crypto.h"
 #include "rtw89_tkip.h"
@@ -581,6 +582,29 @@ static struct ieee80211_supported_band st_band = {
     .n_channels = ARRAY_SIZE(st_channels),
 };
 
+/* Which scans cover a slice of the channels, and where the slice starts. */
+static void test_scan_slices(void)
+{
+    /* background scans: whole while alone, sliced while connected */
+    CHECK(!owly_native_scan_sliced(false, false, false, 0));
+    CHECK(owly_native_scan_sliced(true, false, false, 0));
+    CHECK(!owly_native_scan_sliced(true, false, true, 0));
+    /* with an AWDL peer always, ... */
+    CHECK(owly_native_scan_sliced(false, true, false, 0));
+    CHECK(owly_native_scan_sliced(true, true, true, 0));
+    CHECK(owly_native_scan_sliced(true, true, true, OWLY_NATIVE_SCAN_CHANNELS + 1));
+    /* ... except for a few channels asked for by number: a hotspot's */
+    CHECK(!owly_native_scan_sliced(false, true, true, 1));
+    CHECK(!owly_native_scan_sliced(true, true, true, OWLY_NATIVE_SCAN_CHANNELS));
+    CHECK(!owly_native_scan_sliced(true, false, true, 14));
+
+    CHECK(owly_native_scan_first(true, 8, 54) == 8);
+    CHECK(owly_native_scan_first(false, 8, 54) == 0);
+    /* the position belongs to a longer list: not an empty scan */
+    CHECK(owly_native_scan_first(true, 8, 1) == 0);
+    CHECK(owly_native_scan_first(true, 14, 14) == 0);
+}
+
 static void test_stack(void)
 {
     static const u8 own[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
@@ -925,6 +949,7 @@ int rtw89_selftest(void)
     test_helpers();
     test_crypto();
     test_cfg80211_helpers();
+    test_scan_slices();
     test_stack();
     test_owly_mc();
 
