@@ -1182,6 +1182,31 @@ static struct ieee80211_hw *glue_hw(void)
 #endif
 
 /*
+ * The channel a network is on: the primary channel its own elements name (DS
+ * Parameter Set or HT Operation), as cfg80211_get_bss_channel() does on Linux.
+ * The frequency a frame was received at is not enough: it comes from the
+ * chip's PPDU status, which on an 80 MHz wide channel names the centre of the
+ * block, not the primary channel (155 for a network on 149). @freq stands when
+ * the elements say nothing usable.
+ */
+static u16 glue_bss_freq(const u8 *ies, size_t len, u16 freq)
+{
+    enum nl80211_band band = freq < 3000 ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
+    int chan, own;
+
+    if (freq >= 5925 || !glue_hw())     /* 6 GHz has neither element */
+        return freq;
+    chan = cfg80211_get_ies_channel_number(ies, len, band);
+    if (chan <= 0)
+        return freq;
+    own = ieee80211_channel_to_frequency(chan, band);
+    if (own <= 0 || own - (int)freq > 80 || (int)freq - own > 80 ||
+        !ieee80211_get_channel(glue_hw()->wiphy, own))
+        return freq;
+    return (u16)own;
+}
+
+/*
  * Remember a network from a beacon or probe response. Non-static so the smoke
  * test can feed it frames; everything else reaches it through glue_rx().
  */
@@ -1201,6 +1226,7 @@ void rtw89_glue_note_bss(const u8 *frame, size_t len, u16 freq, s8 signal)
         !ieee80211_is_probe_resp(mgmt->frame_control))
         return;
 
+    freq = glue_bss_freq(frame + fixed, len - fixed, freq);
     ssid = cfg80211_find_elem(WLAN_EID_SSID, frame + fixed, len - fixed);
     /* A hidden network beacons an empty or all-zero SSID. */
     has_ssid = ssid && ssid->datalen && ssid->datalen <= IEEE80211_MAX_SSID_LEN &&
