@@ -913,6 +913,53 @@ static void test_owly_mc(void) {}
 #endif
 
 
+/* ---- completions (linux/completion.h) ---- */
+
+extern int host_iolocks_live;
+extern void (*host_wakeup_hook)(void *event);
+
+static struct completion *freed;
+
+static void free_when_woken(void *event)
+{
+    if (event == freed)
+        memset(freed, 0, sizeof(*freed));
+}
+
+static void test_completions(void)
+{
+    int before = host_iolocks_live;
+    struct completion *c;
+
+    /* as rtw89 does for every waited frame: allocate, wait, just free */
+    for (int i = 0; i < 100; i++) {
+        c = kzalloc(sizeof(*c), GFP_KERNEL);
+        init_completion(c);
+        CHECK(wait_for_completion_timeout(c, 0) == 0);
+        complete(c);
+        CHECK(completion_done(c));
+        CHECK(wait_for_completion_timeout(c, HZ) == 1);
+        CHECK(!completion_done(c));
+        complete_all(c);
+        wait_for_completion(c);
+        CHECK(completion_done(c));
+        reinit_completion(c);
+        CHECK(!completion_done(c));
+        kfree(c);
+    }
+    CHECK(host_iolocks_live == before);
+
+    /* a waiter that timed out frees it as soon as completion_done() */
+    freed = kzalloc(sizeof(*freed), GFP_KERNEL);
+    host_wakeup_hook = free_when_woken;
+    init_completion(freed);
+    complete(freed);
+    init_completion(freed);
+    complete_all(freed);
+    host_wakeup_hook = NULL;
+    kfree(freed);
+}
+
 int rtw89_selftest(void)
 {
     int ret;
@@ -927,6 +974,7 @@ int rtw89_selftest(void)
     test_cfg80211_helpers();
     test_stack();
     test_owly_mc();
+    test_completions();
 
     rtw88_compat_exit();
     return failures;

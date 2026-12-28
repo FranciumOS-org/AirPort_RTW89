@@ -1094,6 +1094,38 @@ int timer_delete_sync(struct timer_list *timer)
 }
 
 /* ------------------------------------------------------------------ */
+/*  Completion locks (linux/completion.h)                               */
+/* ------------------------------------------------------------------ */
+
+#define COMPLETION_LOCKS 16u
+static IOLock *completion_locks[COMPLETION_LOCKS];
+
+IOLock *rtw88_completion_lock(const void *c)
+{
+    return completion_locks[((uintptr_t)c >> 6) % COMPLETION_LOCKS];
+}
+
+static void completion_locks_free(void)
+{
+    for (unsigned int i = 0; i < COMPLETION_LOCKS; i++) {
+        if (completion_locks[i]) IOLockFree(completion_locks[i]);
+        completion_locks[i] = NULL;
+    }
+}
+
+static int completion_locks_alloc(void)
+{
+    for (unsigned int i = 0; i < COMPLETION_LOCKS; i++) {
+        completion_locks[i] = IOLockAlloc();
+        if (!completion_locks[i]) {
+            completion_locks_free();
+            return -ENOMEM;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /*  Init / exit                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -1102,8 +1134,9 @@ int rtw88_compat_init(void)
     if (system_wq || system_long_wq || g_datapath_wq || rtw88_log_lock)
         return -EBUSY;
 
+    if (completion_locks_alloc()) return -ENOMEM;
     work_state_lock = IOLockAlloc();
-    if (!work_state_lock) return -ENOMEM;
+    if (!work_state_lock) { completion_locks_free(); return -ENOMEM; }
     timer_calls_lock = IOLockAlloc();
     rtw88_log_lock = IOSimpleLockAlloc();
     system_wq      = alloc_workqueue("rtw88_system_wq", 0, 0);
@@ -1121,6 +1154,7 @@ int rtw88_compat_init(void)
         }
         IOLockFree(work_state_lock);
         work_state_lock = NULL;
+        completion_locks_free();
         return -ENOMEM;
     }
 
@@ -1140,6 +1174,7 @@ void rtw88_compat_exit(void)
     destroy_workqueue(system_long_wq);
     system_wq = system_long_wq = NULL;
     if (work_state_lock) { IOLockFree(work_state_lock); work_state_lock = NULL; }
+    completion_locks_free();
     g_irq_handler   = NULL;
     g_irq_thread_fn = NULL;
     g_irq_dev_id    = NULL;

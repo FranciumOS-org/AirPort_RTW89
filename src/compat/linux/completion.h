@@ -13,6 +13,12 @@
  * IOLock.  This is safe from any calling context: the interrupt thread_fn now
  * runs in a dedicated workqueue thread (not inside the IOWorkLoop gate), so
  * there is never a need for gate-aware commandSleep / commandWakeup.
+ *
+ * Linux has no call that ends a completion: rtw89 puts one into a structure per
+ * waited frame or firmware reply and just frees the structure. A lock allocated
+ * for each was never freed, so the lock comes from a small fixed set instead
+ * (rtw88_compat.c). Several completions can share one; it is held only inside
+ * the functions below, and the waiters check their own `done` again.
  */
 
 struct completion {
@@ -20,29 +26,37 @@ struct completion {
     IOLock               *lock;
 };
 
+extern IOLock *rtw88_completion_lock(const void *c);
+
 /* Declare only — must call init_completion() before first use */
 #define DECLARE_COMPLETION(name) struct completion name = { .done = 0, .lock = NULL }
 
 static inline void init_completion(struct completion *c)
 {
     c->done = 0;
-    c->lock = IOLockAlloc();
+    c->lock = rtw88_completion_lock(c);
 }
 
+/* Once done is set, completion_done() can be true and c be freed: no access to
+ * c after that, only to the lock. */
 static inline void complete(struct completion *c)
 {
-    IOLockLock(c->lock);
+    IOLock *lock = c->lock;
+
+    IOLockLock(lock);
     c->done++;
-    IOLockWakeup(c->lock, (void *)c, false);
-    IOLockUnlock(c->lock);
+    IOLockWakeup(lock, (void *)c, false);
+    IOLockUnlock(lock);
 }
 
 static inline void complete_all(struct completion *c)
 {
-    IOLockLock(c->lock);
+    IOLock *lock = c->lock;
+
+    IOLockLock(lock);
     c->done = ~0u;
-    IOLockWakeup(c->lock, (void *)c, false);
-    IOLockUnlock(c->lock);
+    IOLockWakeup(lock, (void *)c, false);
+    IOLockUnlock(lock);
 }
 
 static inline void wait_for_completion(struct completion *c)
