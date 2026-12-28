@@ -2304,6 +2304,30 @@ static int test_join(void)
     rtw89_glue_leave();
     EXPECT(link_state() == RTW89_GLUE_LINK_DOWN);
 
+    /* The same beacon reported at the centre of the 80 MHz block, as the chip
+     * does while it is that wide: still listed on its primary channel, and
+     * still joined there. */
+    ap_freq = 5210;
+    ap_send_beacon();
+    ap_freq = 5180;
+    {
+        struct rtw89_glue_bss list[8];
+        unsigned int i, n = rtw89_glue_scan_results(list, 8), found = 0;
+
+        for (i = 0; i < n; i++)
+            if (!strcmp(list[i].ssid, "testnet5")) {
+                found++;
+                EXPECT(list[i].freq == 5180 && list[i].channel == 36);
+            }
+        EXPECT(found == 1);
+    }
+    EXPECT(join_testnet(AP_PASSWORD, 0));
+    EXPECT(wait_link(RTW89_GLUE_LINK_ASSOCIATED));
+    rtw89_glue_link(&link);
+    EXPECT(link.freq == 5180 && link.width == 80 && link.center_freq == 5210);
+    rtw89_glue_leave();
+    EXPECT(link_state() == RTW89_GLUE_LINK_DOWN);
+
     /* One network on both bands, as most home routers have it: the 5 GHz side
      * when its signal is good, even if the 2.4 GHz one is stronger; not when
      * macOS named an access point, nor when the 5 GHz one is weak, nor when
@@ -2694,9 +2718,10 @@ static int test_probed_device(void)
     rtw89_glue_note_bss(beacon, sizeof(beacon), 2437, -60);
     rtw89_glue_note_bss(beacon, sizeof(beacon), 2437, -55);
     rtw89_glue_note_bss(beacon, 10, 2437, -40);             /* truncated: ignored */
+    rtw89_glue_note_bss(beacon, sizeof(beacon), 2442, -70); /* heard next door: still channel 6 */
     EXPECT(rtw89_glue_scan_results(bss, 4) == 1);
     EXPECT(!strcmp(bss[0].ssid, "test") && bss[0].ssid_len == 4);
-    EXPECT(bss[0].channel == 6 && bss[0].signal == -55 && bss[0].seen == 2);
+    EXPECT(bss[0].channel == 6 && bss[0].signal == -55 && bss[0].seen == 3);
     EXPECT(bss[0].capability == 0x0411);
     /* privacy bit without an RSN element: WEP or WPA1, 802.11b/g */
     EXPECT(bss[0].mode == 0 && bss[0].width == 20 && bss[0].security == RTW89_GLUE_SEC_WEP_WPA1);
