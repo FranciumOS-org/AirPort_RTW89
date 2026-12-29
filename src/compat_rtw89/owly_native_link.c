@@ -296,6 +296,22 @@ uint8_t owly_link_follow_channel(struct owly_native_link *s,uint64_t now)
     return want;
 }
 
+uint16_t owly_link_channel_slots(struct owly_native_link *s,uint64_t now,uint8_t ch)
+{
+    uint16_t slots=0;
+    if (!s || !s->active || !ch) return 0;
+    expire(s,now);
+    const struct owly_link_peer *root=master_peer(s,now);
+    if (!root) return 0;
+    for(unsigned i=0;i<OWLY_LINK_PEERS;i++) {
+        const struct owly_link_peer *p=&s->peers[i];
+        if(!fresh(p,now) || memcmp(p->master,root->mac,6))continue;
+        for(unsigned j=0;j<16u;j++)
+            if(p->channels[j]==ch)slots|=(uint16_t)(1u<<j);
+    }
+    return slots;
+}
+
 /* Multichannel: the main social channel of the peer that sent us data
  * most recently (within 5 s), 0 when none. The device we are talking to
  * matters more than the strongest root. Ties keep the current channel. */

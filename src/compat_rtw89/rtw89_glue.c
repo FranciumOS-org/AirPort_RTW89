@@ -464,6 +464,14 @@ static struct {
     uint64_t peer_log_us, ap_peer_us;
     uint8_t last_follow, last_data_ch, ap_peer_ch;
     bool last_rooted;
+    /* On ch 6 to hear a peer's multicast (owly_mc_ask_slot()). Not "present":
+     * AWDL lives on .channel and waits until the radio is back there. */
+    bool ask_present, ask_on;
+    bool ask_off;   /* boot-arg -owlynoask6 */
+    struct owly_mc_stream stream;
+    uint32_t ask_avg_us, ask_lead_us, ask_max_us;
+    uint64_t ask_unicast_us; /* the link forgets it when AWDL changes channel */
+    unsigned long ask_visits, ask_heard, ask_visits0, ask_heard0;
 } owly_mc;
 static bool owly_mc_social(uint8_t ch)
 {
@@ -878,6 +886,7 @@ int rtw89_glue_probe(const struct rtw89_glue_platform *platform,
     {
         char flag[8];
         owly_mc.off = PE_parse_boot_argn("-owlynomc", flag, sizeof(flag));
+        owly_mc.ask_off = PE_parse_boot_argn("-owlynoask6", flag, sizeof(flag));
     }
     wiphy_delayed_work_init(&owly_mc_work, owly_mc_work_run);
 #endif
@@ -1423,7 +1432,7 @@ static bool owly_abi6_action_to_platform(void *opaque, const uint8_t source[6],
             source && !(source[0] & 1u) &&
             (source[0] | source[1] | source[2] | source[3] | source[4] | source[5])) {
             spin_lock(&owly_link_lock);
-            if (owly_mc.enabled && !owly_mc.home && !owly_mc.present &&
+            if (owly_mc.enabled && !owly_mc.home && !owly_mc.present && !owly_mc.ask_present &&
                 meta->channel != owly_mc.channel &&
                 memcmp(source, owly_link_state.local, 6)) {
                 owly_mc.ap_peer_ch = meta->channel;
@@ -1528,7 +1537,18 @@ static void owly_awdl_deliver_rx(struct sk_buff *skb)
 #ifdef OWLY_MC_BUILT
         /* Visiting ch 6 for multichannel AWDL: judge the frame against the
          * social channel we are on, not the AP's. */
-        if (owly_mc.enabled && status->freq == owly_mc_freq(owly_mc.channel)) {
+        if (owly_mc.ask_present && status->freq == 2437) {
+            /* Here for the peers' multicast only. Their action frames would
+             * move peer and clock to ch 6; those come on .channel. */
+            if (skb->data[0] == 0xd0u) {
+                kfree_skb(skb);
+                return;
+            }
+            st.freq = 2437;
+            st.center_freq = 2437;
+            st.width = 20;
+            __atomic_fetch_add(&owly_mc.ask_heard, 1ul, __ATOMIC_RELAXED);
+        } else if (owly_mc.enabled && status->freq == owly_mc_freq(owly_mc.channel)) {
             st.freq = status->freq;
             st.center_freq = status->freq;
             st.width = 20;
@@ -1720,7 +1740,18 @@ static void glue_rx(void *ctx, struct ieee80211_sta *sta, struct sk_buff *skb)
 #ifdef OWLY_MC_BUILT
         /* Visiting ch 6 for multichannel AWDL: judge the frame against the
          * social channel we are on, not the AP's. */
-        if (owly_mc.enabled && status->freq == owly_mc_freq(owly_mc.channel)) {
+        if (owly_mc.ask_present && status->freq == 2437) {
+            /* Here for the peers' multicast only. Their action frames would
+             * move peer and clock to ch 6; those come on .channel. */
+            if (skb->data[0] == 0xd0u) {
+                kfree_skb(skb);
+                return;
+            }
+            st.freq = 2437;
+            st.center_freq = 2437;
+            st.width = 20;
+            __atomic_fetch_add(&owly_mc.ask_heard, 1ul, __ATOMIC_RELAXED);
+        } else if (owly_mc.enabled && status->freq == owly_mc_freq(owly_mc.channel)) {
             st.freq = status->freq;
             st.center_freq = status->freq;
             st.width = 20;
@@ -2099,9 +2130,9 @@ static void owly_core04f_try_once(void);
 static void owly_scc_filter_set(bool should_enable, unsigned int freq)
 {
 #ifdef OWLY_MC_BUILT
-    if (owly_mc.present) {
+    if (owly_mc.present || owly_mc.ask_present) {
         should_enable = true; /* visiting AWDL: keep the AWDL filter */
-        freq = owly_mc_freq(owly_mc.channel);
+        freq = owly_mc_freq(owly_mc.ask_present ? 6 : owly_mc.channel);
     }
 #endif
     struct ieee80211_hw *hw = glue_hw();
@@ -2830,7 +2861,7 @@ int rtw89_glue_awdl_radio_status(struct rtw89_glue_awdl_radio_status *out)
 static bool owly_awdl_away(void)
 {
 #ifdef OWLY_MC_BUILT
-    if (owly_mc.enabled && !owly_mc.present && !owly_mc.home)
+    if (owly_mc.enabled && (owly_mc.ask_present || (!owly_mc.present && !owly_mc.home)))
         return true;
 #endif
     return glue.scanning;
@@ -2987,15 +3018,46 @@ static void owly_mc_enter(void)
     struct cfg80211_chan_def def;
     if (owly_mc.present || !link || !social)
         return;
+    const bool hop = owly_mc.ask_present; /* from ch 6, not from the AP */
     const uint64_t start = glue_now_us();
     cfg80211_chandef_create(&def, social, NL80211_CHAN_NO_HT);
     const int rc = rtw89_compat_owly_visit(hw->priv, link, &def);
+    owly_mc.ask_present = false;
     owly_mc.present = true;
     owly_mc.visits++;
 #if defined(OWLY_SCC_SOCIAL_RX) && OWLY_SCC_SOCIAL_RX
     owly_scc_filter_set(true, owly_mc_freq(owly_mc.channel));
 #endif
-    owly_mc_note_switch(true, glue_now_us() - start, rc);
+    if (!hop) /* a hop has no null frame: not the time a visit takes */
+        owly_mc_note_switch(true, glue_now_us() - start, rc);
+}
+
+/* To ch 6, from the AP or from the AWDL channel, to listen only. */
+static void owly_mc_ask_enter(void)
+{
+    struct ieee80211_hw *hw = glue_hw();
+    struct rtw89_vif_link *link = owly_mc_sta_link();
+    struct ieee80211_channel *ch6 = ieee80211_get_channel(hw->wiphy, 2437);
+    struct cfg80211_chan_def def;
+    if (owly_mc.ask_present || !link || !ch6)
+        return;
+    const uint64_t start = glue_now_us();
+    cfg80211_chandef_create(&def, ch6, NL80211_CHAN_NO_HT);
+    owly_mc.present = false;
+    owly_mc.ask_present = true;
+    owly_sync_recheck(); /* first: our own AWDL TX must stop before we go */
+    const int rc = rtw89_compat_owly_visit(hw->priv, link, &def);
+    owly_mc.ask_visits++;
+#if defined(OWLY_SCC_SOCIAL_RX) && OWLY_SCC_SOCIAL_RX
+    owly_scc_filter_set(true, 2437);
+#endif
+    const uint64_t took = glue_now_us() - start;
+    const uint32_t us = took > 0xffffffffu ? 0xffffffffu : (uint32_t)took;
+    if (us > owly_mc.ask_max_us)
+        owly_mc.ask_max_us = us;
+    owly_mc.ask_lead_us = owly_mc_lead(&owly_mc.ask_avg_us, us);
+    if (rc)
+        owly_mc.null_failures++;
 }
 
 /* Back to the AP. Safe to call in any state; wiphy lock held. */
@@ -3003,9 +3065,10 @@ static void owly_mc_leave(void)
 {
     struct ieee80211_hw *hw = glue_hw();
     struct rtw89_vif_link *link;
-    if (!owly_mc.present)
+    if (!owly_mc.present && !owly_mc.ask_present)
         return;
     owly_mc.present = false;
+    owly_mc.ask_present = false;
     link = owly_mc_sta_link();
     const uint64_t start = glue_now_us();
     const int rc = link ? rtw89_compat_owly_visit(hw->priv, link, NULL) : -ENOLINK;
@@ -3026,6 +3089,7 @@ static void owly_mc_stop(void)
 {
     const bool was = owly_mc.enabled;
     owly_mc_leave();
+    owly_mc.ask_on = false;
     owly_mc.enabled = false;
     owly_mc.slots = 0;
     owly_mc.root_slots = 0;
@@ -3158,6 +3222,10 @@ static void owly_mc_work_run(struct wiphy *wiphy, struct wiphy_work *work)
         owly_mc.ap_peer_us = 0;
     }
     const uint8_t ap_peer_ch = owly_mc.ap_peer_ch;
+    const uint16_t ch6_slots = owly_link_channel_slots(&owly_link_state, now, 6);
+    const uint64_t data_frames = data_rx + owly_link_state.tx_handoffs;
+    if (owly_link_state.last_unicast_activity_us > owly_mc.ask_unicast_us)
+        owly_mc.ask_unicast_us = owly_link_state.last_unicast_activity_us;
     spin_unlock(&owly_link_lock);
     /* A peer sending us data (a TLS handshake, a transfer) needs the
      * slots as much as our own queue does. */
@@ -3216,6 +3284,45 @@ static void owly_mc_work_run(struct wiphy *wiphy, struct wiphy_work *work)
             owly_sync_recheck();
         }
     }
+    /* Listen on ch 6 too while a peer may still have something to ask. */
+    const bool streaming = owly_mc_stream_step(&owly_mc.stream, now, data_frames);
+    const int ask = wanted && !owly_mc.ask_off && owly_mc.channel != 6 && owly_mc_channel_ok(6) ?
+                    owly_mc_ask_slot(ch6_slots, now, owly_mc.ask_unicast_us, streaming) : -1;
+    if ((ask >= 0) != owly_mc.ask_on) {
+        const unsigned long heard6 = __atomic_load_n(&owly_mc.ask_heard, __ATOMIC_RELAXED);
+        owly_mc.ask_on = ask >= 0;
+        if (ask >= 0) {
+            IOLog("OWLY ask6: listening on ch 6 in slot %d (peers there 0x%04x, AWDL on ch %u%s)\n",
+                  ask, (unsigned)ch6_slots, (unsigned)owly_mc.channel, owly_mc.home ? ", home" : "");
+            owly_mc.ask_visits0 = owly_mc.ask_visits;
+            owly_mc.ask_heard0 = heard6;
+        } else {
+            IOLog("OWLY ask6: off, %lu visits, %lu data frames heard, switch avg=%uus max=%uus%s\n",
+                  owly_mc.ask_visits - owly_mc.ask_visits0, heard6 - owly_mc.ask_heard0,
+                  (unsigned)owly_mc.ask_avg_us, (unsigned)owly_mc.ask_max_us,
+                  streaming ? " (transfer runs)" : "");
+        }
+    }
+    const uint32_t ask_lead = (owly_mc.ask_lead_us ? owly_mc.ask_lead_us : OWLY_MC_LEAD_MAX_US) +
+                              OWLY_MC_ASK_EARLY_US;
+    if (owly_mc.home && (ask >= 0 || owly_mc.ask_present)) {
+        const unsigned at = owly_mc_slot(seq, phase, &until);
+        const enum owly_mc_place place = owly_mc_where(0, ask, true, at, until, 0, ask_lead);
+        owly_mc.slots = 0;
+        owly_sync_state.presence_slots = 0;
+        if ((place == OWLY_MC_ASK) != owly_mc.ask_present) {
+            if (place == OWLY_MC_ASK)
+                owly_mc_ask_enter();
+            else
+                owly_mc_leave();
+            owly_sync_recheck();
+        }
+        uint64_t next = owly_mc_where_next_us(ask, at, until, 0, ask_lead);
+        const uint64_t used = glue_now_us() - now;
+        next = next > used + 1000u ? next - used : 1000u;
+        wiphy_delayed_work_queue(wiphy, &owly_mc_work, usecs_to_jiffies((unsigned)next));
+        return;
+    }
     if (owly_mc.home) {
         /* Single channel, as before multichannel: AWDL all the time. */
         owly_mc.slots = 0;
@@ -3229,7 +3336,7 @@ static void owly_mc_work_run(struct wiphy *wiphy, struct wiphy_work *work)
         owly_mc.root_slots = social_slots;
     else if (!rooted && owly_mc.root_slots && now - owly_mc.root_us <= 3000000u)
         social_slots = owly_mc.root_slots;
-    const uint16_t slots = owly_mc_pick_slots(social_slots, peers, busy);
+    const uint16_t slots = owly_mc_ask_plan(owly_mc_pick_slots(social_slots, peers, busy), ask);
     if (slots != owly_mc.slots &&
         (!owly_mc.slot_log_us || now - owly_mc.slot_log_us >= 5000000u)) {
         owly_mc.slot_log_us = now;
@@ -3241,15 +3348,18 @@ static void owly_mc_work_run(struct wiphy *wiphy, struct wiphy_work *work)
     owly_sync_state.presence_slots = slots;
     const unsigned slot = owly_mc_slot(seq, phase, &until);
     const uint32_t lead = owly_mc.lead_us ? owly_mc.lead_us : OWLY_MC_LEAD_US;
-    const bool want = wanted && owly_mc_want_social(slots, slot, until, lead);
-    if (want != owly_mc.present) {
-        if (want)
+    const enum owly_mc_place place = !wanted ? OWLY_MC_AP :
+        owly_mc_where(slots, ask, false, slot, until, lead, ask_lead);
+    if ((place == OWLY_MC_SOCIAL) != owly_mc.present || (place == OWLY_MC_ASK) != owly_mc.ask_present) {
+        if (place == OWLY_MC_SOCIAL)
             owly_mc_enter();
+        else if (place == OWLY_MC_ASK)
+            owly_mc_ask_enter();
         else
             owly_mc_leave();
         owly_sync_recheck();
     }
-    uint64_t delay = wanted ? owly_mc_next_check_us(until, lead) : 250000u;
+    uint64_t delay = wanted ? owly_mc_where_next_us(ask, slot, until, lead, ask_lead) : 250000u;
     const uint64_t spent = glue_now_us() - now;
     delay = delay > spent + 1000u ? delay - spent : 1000u;
     wiphy_delayed_work_queue(wiphy, &owly_mc_work, usecs_to_jiffies((unsigned)delay));

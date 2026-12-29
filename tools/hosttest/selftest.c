@@ -814,6 +814,43 @@ int rtw89_selftest(void);
 #include "owly_awdl_mc.h"
 #include "owly_native_config.h"
 #include "owly_native_link.h"
+/* Five periods of the visit loop (owly_mc_where(), owly_mc_where_next_us())
+ * for the plan @slots, 0 meaning AWDL on the AP's own channel. Every stay on
+ * ch 6 must cover 10 ms before to 25 ms after the start of slot 8. Returns the
+ * time the AP had us, in us; *asks: stays that did. */
+static uint64_t ask6_run(uint16_t slots, int ask, uint32_t took, unsigned *asks)
+{
+    const bool home = !slots;
+    const uint16_t s = owly_mc_ask_plan(slots, ask);
+    const uint32_t lead = home ? 0 : took + 2000 > OWLY_MC_LEAD_MAX_US ? OWLY_MC_LEAD_MAX_US : took + 2000;
+    const uint32_t ask_lead = took + 2000 + OWLY_MC_ASK_EARLY_US;
+    const uint32_t period = 16u * OWLY_MC_SLOT_US;
+    enum owly_mc_place at = home ? OWLY_MC_SOCIAL : OWLY_MC_AP;
+    uint64_t t = 0, ap_us = 0, ask_from = 0;
+    while (t < 5ull * period) {
+        const unsigned slot = (unsigned)(t / OWLY_MC_SLOT_US) & 15u;
+        const uint32_t left = OWLY_MC_SLOT_US - (uint32_t)(t % OWLY_MC_SLOT_US);
+        const enum owly_mc_place want = owly_mc_where(s, ask, home, slot, left, lead, ask_lead);
+        uint64_t next = t + owly_mc_where_next_us(ask, slot, left, lead, ask_lead);
+        uint64_t here = t;
+        if (want != at) {
+            if (at == OWLY_MC_ASK && t > period && ask_from <= 8u * OWLY_MC_SLOT_US - 10000u &&
+                t % period >= 8u * OWLY_MC_SLOT_US + 25000u)
+                ++*asks;
+            at = want;
+            here = t + took;
+            if (at == OWLY_MC_ASK)
+                ask_from = here % period;
+        }
+        if (next < here + 1000u)
+            next = here + 1000u;
+        if (at == OWLY_MC_AP || home)
+            ap_us += at == OWLY_MC_ASK ? 0 : next - here;
+        t = next;
+    }
+    return ap_us;
+}
+
 /* ---- multichannel AWDL slot policy (owly_awdl_mc.h) ---- */
 static void test_owly_mc(void)
 {
@@ -851,6 +888,48 @@ static void test_owly_mc(void)
         CHECK(owly_mc_lead(&avg, 900000) <= OWLY_MC_LEAD_MAX_US);
         CHECK(owly_mc_want_social(0x0004, 1, 16000, lead));
     }
+    /* A transfer is told from a handshake by its rate, and outlives a pause. */
+    {
+        struct owly_mc_stream st = {0};
+        uint64_t t = 1000000, n = 0;
+        CHECK(!owly_mc_stream_step(&st, t, n));
+        for (int i = 0; i < 20; i++) { t += 100000; n += 20; CHECK(!owly_mc_stream_step(&st, t, n)); }
+        for (int i = 0; i < 10; i++) { t += 100000; n += 900; (void)owly_mc_stream_step(&st, t, n); }
+        CHECK(st.on);
+        for (int i = 0; i < 15; i++) { t += 100000; CHECK(owly_mc_stream_step(&st, t, n)); }
+        for (int i = 0; i < 15; i++) { t += 100000; (void)owly_mc_stream_step(&st, t, n); }
+        CHECK(!st.on && !owly_mc_stream_step(&st, t + 100000, 0));
+    }
+    /* Listening on ch 6 in the slot in which an iPhone multicasts. */
+    {
+        CHECK(owly_mc_ask_slot(0x0100, 1000, 900, false) == 8);
+        CHECK(owly_mc_ask_slot(0x0101, 1000, 900, false) == 8);
+        CHECK(owly_mc_ask_slot(0x0011, 1000, 900, false) == 0);
+        CHECK(owly_mc_ask_slot(0x0100, 1000, 1001, false) == 8); /* data after "now" */
+        CHECK(owly_mc_ask_slot(0, 1000, 900, false) == -1);
+        CHECK(owly_mc_ask_slot(0x0100, 1000, 0, false) == -1);
+        CHECK(owly_mc_ask_slot(0x0100, 1000, 900, true) == -1);
+        CHECK(owly_mc_ask_slot(0x0100, 900 + OWLY_MC_ASK_HOLD_US, 900, false) == 8);
+        CHECK(owly_mc_ask_slot(0x0100, 901 + OWLY_MC_ASK_HOLD_US, 900, false) == -1);
+        /* awake: stay through slot 7, the AP gets 11, 12 and 15 */
+        CHECK(owly_mc_ask_plan(0x767f, 8) == 0x66ff);
+        CHECK(owly_mc_ask_plan(0x767f, -1) == 0x767f);
+        CHECK(owly_mc_ask_plan(0x0404, 8) == 0x0404); /* asleep: nothing to change */
+        CHECK(owly_mc_ask_plan(0x0607, 8) == 0x0607);
+        /* The schedules seen on the air (0: the AP is on ch 149 itself), with
+         * switches that take 16 to 36 ms. */
+        static const uint16_t plans[] = {0x767f, 0x0404, 0x0607, 0x0e0f, 0x1455, 0x0005, 0};
+        for (unsigned m = 0; m < sizeof(plans) / sizeof(plans[0]); m++) {
+            for (uint32_t took = 16000; took <= 36000; took += 4000) {
+                unsigned asks = 0, none = 0;
+                const uint64_t with = ask6_run(plans[m], 8, took, &asks);
+                const uint64_t without = ask6_run(plans[m], -1, took, &none);
+                CHECK(asks == 4 && !none);
+                /* the AP keeps most of the time it had */
+                CHECK(with * 4u >= without * 3u);
+            }
+        }
+    }
 
     /* The schedule clock: local time when no root is known, and it keeps
      * answering while TX is paused (the radio is with the AP). */
@@ -884,6 +963,28 @@ static void test_owly_mc(void)
     link.sync_enabled = false;
     CHECK(owly_link_admit_ipv6(&link, peer, local, ip6, sizeof(ip6),
                                1000000 + 50000) == OWLY_LINK_IPV6_INACTIVE);
+
+    /* An awake iPhone: 149 but for slot 8. A stranger with another master and
+     * a peer not heard for 3 s do not count. */
+    link.sync_enabled = true;
+    for (unsigned i = 0; i < 3; i++) {
+        struct owly_link_peer *p = &link.peers[i];
+        p->used = true;
+        memcpy(p->mac, peer, 6);
+        p->mac[5] = (uint8_t)(peer[5] + i);
+        memcpy(p->master, peer, 6);
+        p->last_rx_us = i == 2 ? 1000000 : 4000000;
+        p->last_data_rx_us = 0;
+        p->clock_valid = i == 0; /* the one to follow */
+        p->clock_rx_us = p->last_rx_us;
+        for (unsigned j = 0; j < 16; j++)
+            p->channels[j] = i == 0 ? (j == 8 ? 6 : 149) : 6;
+    }
+    link.peers[1].master[5] ^= 0x40;
+    CHECK(owly_link_channel_slots(&link, 4050000, 6) == 0x0100);
+    CHECK(owly_link_channel_slots(&link, 4050000, 149) == 0xfeff);
+    CHECK(owly_link_channel_slots(&link, 4050000, 44) == 0);
+    CHECK(owly_link_channel_slots(&link, 9000000, 6) == 0); /* all gone */
 
     /* SET129 channel sequence accepts Apple's social-6 / sparse sequences while
      * bound on 149, while still rejecting invalid lengths, channels and tails. */

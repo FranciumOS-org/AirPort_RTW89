@@ -95,4 +95,131 @@ static inline uint32_t owly_mc_lead(uint32_t *avg_us, uint32_t sample_us)
         lead = OWLY_MC_LEAD_US;
     return lead > OWLY_MC_LEAD_MAX_US ? OWLY_MC_LEAD_MAX_US : lead;
 }
+
+/* An iPhone keeps slot 8 of the sequence on ch 6 even while it is awake on 149
+ * (999.....699.....), and that is where its multicast goes: one burst every 16
+ * slots, within 10 ms of the start of slot 8 (40 of 40 frames, MT7612U on ch 6).
+ * After it has asked where AirDrop is, it still needs the TXT record of the
+ * service, and asks for it there by multicast DNS. With AWDL on 149 we never
+ * heard that and never answered, and AirDrop stayed at "Waiting" until the
+ * iPhone gave up after 45 s, with the access point on 2.4 GHz and on 149 alike.
+ * So for a while after unicast data was exchanged, listen on ch 6 in that slot. */
+#define OWLY_MC_ASK_HOLD_US 50000000u
+#define OWLY_MC_ASK_EARLY_US 12000u /* the burst can start this much early */
+#define OWLY_MC_ASK_END_US 15000u   /* leave this long before the slot is over */
+
+/* Is a transfer running? @frames: AWDL data frames so far, both ways. */
+#define OWLY_MC_STREAM_WINDOW_US 500000u
+#define OWLY_MC_STREAM_FRAMES 300u /* per window, about 0.9 MB/s */
+#define OWLY_MC_STREAM_LINGER_US 2000000u
+struct owly_mc_stream {
+    bool on, primed;
+    uint64_t tick_us, frames, busy_us;
+};
+static inline bool owly_mc_stream_step(struct owly_mc_stream *s, uint64_t now, uint64_t frames)
+{
+    if (!s->primed || now < s->tick_us || frames < s->frames) {
+        s->primed = true;
+        s->on = false;
+        s->tick_us = now;
+        s->frames = frames;
+        return false;
+    }
+    if (now - s->tick_us < OWLY_MC_STREAM_WINDOW_US)
+        return s->on;
+    const uint64_t rate = (frames - s->frames) * OWLY_MC_STREAM_WINDOW_US / (now - s->tick_us);
+    s->tick_us = now;
+    s->frames = frames;
+    if (rate >= OWLY_MC_STREAM_FRAMES) {
+        s->on = true;
+        s->busy_us = now;
+    } else if (now - s->busy_us >= OWLY_MC_STREAM_LINGER_US) {
+        s->on = false;
+    }
+    return s->on;
+}
+
+/* The slot to listen in, or -1. @ch6: the slots the peers spend on ch 6;
+ * @unicast_us: when unicast data was last exchanged, 0 = never;
+ * @streaming: a transfer is running, there is nothing left to ask. */
+static inline int owly_mc_ask_slot(uint16_t ch6, uint64_t now, uint64_t unicast_us, bool streaming)
+{
+    if (!ch6 || !unicast_us || streaming ||
+        (now > unicast_us && now - unicast_us > OWLY_MC_ASK_HOLD_US))
+        return -1;
+    if (ch6 & (1u << 8))
+        return 8;
+    int slot = 0;
+    while (!(ch6 & (1u << slot)))
+        slot++;
+    return slot;
+}
+
+/* The visit plan @slots with room for listening in slot @ask: stay on the
+ * social channel through the slot before it rather than touch the access point
+ * for a few ms, and give the access point one more slot next to one it has. */
+static inline uint16_t owly_mc_ask_plan(uint16_t slots, int ask)
+{
+    if (ask < 0)
+        return slots;
+    slots &= (uint16_t)~(1u << ask);
+    if (!(slots & (1u << ((ask + 14) & 15))) || (slots & (1u << ((ask + 15) & 15))))
+        return slots;
+    slots |= (uint16_t)(1u << ((ask + 15) & 15));
+    for (int i = 1; i < 14; i++) {
+        const int at = (ask + i) & 15, next = (at + 1) & 15;
+        if (!(slots & (1u << at)) && (slots & (1u << next)) && i + 1 < 14) {
+            slots &= (uint16_t)~(1u << next);
+            break;
+        }
+    }
+    return slots;
+}
+
+enum owly_mc_place {
+    OWLY_MC_AP,     /* on the access point's channel, AWDL waits */
+    OWLY_MC_SOCIAL, /* on the AWDL channel (which may be the AP's: home) */
+    OWLY_MC_ASK,    /* on ch 6, listening only */
+};
+static inline uint32_t owly_mc_ask_end_us(uint32_t lead_us)
+{
+    return lead_us > OWLY_MC_ASK_END_US ? lead_us : OWLY_MC_ASK_END_US;
+}
+/* Where the radio should be now. @ask: owly_mc_ask_slot(); @home: the AWDL
+ * channel is the access point's own. */
+static inline enum owly_mc_place owly_mc_where(uint16_t slots, int ask, bool home, unsigned slot,
+                                               uint32_t until_next_us, uint32_t lead_us,
+                                               uint32_t ask_lead_us)
+{
+    const unsigned next = (slot + 1u) & 15u;
+    if (ask >= 0) {
+        const uint32_t end = owly_mc_ask_end_us(lead_us);
+        if (slot == (unsigned)ask) {
+            if (until_next_us > end)
+                return OWLY_MC_ASK;
+            if (slots & (1u << next))
+                return OWLY_MC_SOCIAL;
+        } else if (next == (unsigned)ask && until_next_us <= ask_lead_us) {
+            return OWLY_MC_ASK;
+        }
+    }
+    return home || owly_mc_want_social(slots, slot, until_next_us, lead_us) ?
+           OWLY_MC_SOCIAL : OWLY_MC_AP;
+}
+/* Delay until owly_mc_where() may answer differently. */
+static inline uint32_t owly_mc_where_next_us(int ask, unsigned slot, uint32_t until_next_us,
+                                             uint32_t lead_us, uint32_t ask_lead_us)
+{
+    uint32_t wait = owly_mc_next_check_us(until_next_us, lead_us);
+    if (ask >= 0) {
+        uint32_t edge = 0;
+        if (((slot + 1u) & 15u) == (unsigned)ask)
+            edge = ask_lead_us;
+        else if (slot == (unsigned)ask)
+            edge = owly_mc_ask_end_us(lead_us);
+        if (edge && until_next_us > edge && until_next_us - edge < wait)
+            wait = until_next_us - edge;
+    }
+    return wait;
+}
 #endif

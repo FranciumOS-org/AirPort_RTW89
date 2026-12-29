@@ -100,6 +100,14 @@ int rtw89_compat_owly_visit(struct rtw89_dev *rtwdev, struct rtw89_vif_link *sta
             .trigger = sta_link,
         };
 
+        if (rtwvif->offchan) {
+            /* On a visit already: from one social channel straight to the
+             * other. The AP knows we are away; only the radio moves. */
+            rtw89_config_roc_chandef(rtwdev, sta_link, NULL);
+            rtw89_config_roc_chandef(rtwdev, sta_link, social);
+            rtw89_set_channel(rtwdev);
+            return 0;
+        }
         rtw89_chanctx_pause(rtwdev, &pause_parm);
         ret = rtw89_core_send_nullfunc(rtwdev, sta_link, true, true,
                                        RTW89_ROC_TX_TIMEOUT);
