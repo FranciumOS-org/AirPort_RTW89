@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "AirPortRTW89.hpp"
 #include "rtw89_chips.h"
+#include "TX6Board.hpp"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
@@ -456,13 +457,13 @@ bool AirPort_RTW89::start(IOService *provider)
     }
     _pciOpen = true;
 
-    /* A device nobody has driven yet may have been left in D3. */
-    ensurePciReady();
-
-    /* rtw89 keeps its registers in BAR 2. */
-    _mmio = _pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
-    if (!_mmio) {
-        LOG("could not map BAR 2");
+    _tx6 = device.tx6 = tx6wifi::matches(*_pci);
+    if (!_tx6) {
+        ensurePciReady();
+        _mmio = _pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+    }
+    if ((_tx6 && !prepareTx6Pci()) || !_mmio) {
+        LOG("could not prepare PCI device and BAR 2");
         teardown();
         return false;
     }
@@ -511,12 +512,13 @@ bool AirPort_RTW89::start(IOService *provider)
     /* The interrupt source stays disabled: probe leaves the chip powered down.
      * The glue enables it (irqEnable) when the radio is brought up. */
 
-    /* With the front in the registry this is the Wi-Fi device's driver;
-     * without it, an Ethernet-style interface of our own. */
+    /* The front may enable the device before connectFront returns. */
     _powerNotifier = registerPrioritySleepWakeInterest(&AirPort_RTW89::powerEvent, this);
     if (connectFront()) {
         /* Wi-Fi is on until macOS says otherwise */
+        IOLockLock(_commandLock);
         int up = radioUp();
+        IOLockUnlock(_commandLock);
 
         if (up)
             LOG("could not start the radio: %d", up);
@@ -898,6 +900,46 @@ void AirPort_RTW89::ensurePciReady()
     _pci->setBusMasterEnable(true);
 }
 
+// TX6 board checks apply to both first probe and every radio restart.
+// Keep the original BAR mapping: the probe passes its address to the HAL.
+bool AirPort_RTW89::prepareTx6Pci()
+{
+    if (!_pci || !_pciOpen || !tx6wifi::matches(*_pci))
+        return false;
+    IOByteCount pmCap = 0;
+    if (!_pci->extendedFindPCICapability(kIOPCIPowerManagementCapability, &pmCap) ||
+        pmCap < 0x40 || pmCap > 0xf8 || (pmCap & 3) ||
+        !tx6wifi::powerUp(*_pci, static_cast<uint32_t>(pmCap) + 4,
+                         [](unsigned ms) { IOSleep(ms); })) {
+        LOG("TX6 PCI power state unavailable or D0 transition timed out");
+        return false;
+    }
+    _pci->setMemoryEnable(true);
+    if (!_mmio && !_probed)
+        _mmio = _pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+    if (!_mmio || !_mmio->getVirtualAddress() || _mmio->getLength() < tx6wifi::kBarLength) {
+        LOG("TX6 BAR 2 missing or too short");
+        return false;
+    }
+    _pci->setBusMasterEnable(true);
+    const UInt16 cmd = _pci->configRead16(kIOPCIConfigCommand);
+    constexpr UInt16 required = kIOPCICommandMemorySpace | kIOPCICommandBusMaster;
+    if (cmd == 0xffff || (cmd & required) != required) {
+        LOG("TX6 PCI memory or bus mastering unavailable");
+        return false;
+    }
+    return true;
+}
+
+int AirPort_RTW89::radioUp()
+{
+    if (_halting) return -100;
+    if (_asleep) return -101;
+    if (_tx6 && (!_probed || (!rtw89_glue_is_up() && !prepareTx6Pci())))
+        return -102;
+    return rtw89_glue_up();
+}
+
 void AirPort_RTW89::sleepRadio()
 {
     bool wasUp = false;
@@ -934,8 +976,11 @@ void AirPort_RTW89::wakeRadio()
     _asleep = false;
     bringUp = _upBeforeSleep;
     _wokeRadioOff = !bringUp;
+    if (_native)
+        nativeResetScanState();
     if (bringUp) {
-        ensurePciReady();
+        if (!_tx6)
+            ensurePciReady();
         ret = radioUp();
     }
     IOLockUnlock(_commandLock);

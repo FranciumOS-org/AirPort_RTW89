@@ -103,6 +103,7 @@ private:
     void nativeDriverAvailable(bool available);
     void nativeNotifyDriverAvailable();
     /* macOS asks again whether the radio is on */
+    void nativeResetScanState();
     void nativePowerChanged();
     static bool frontExpected();
     int nativeRequest(bool isSet, int number, void *data);
@@ -151,8 +152,9 @@ private:
 #endif
     static void backPower(void *ctx, bool on);
     void ensurePciReady();
+    bool prepareTx6Pci();
     /* The radio on, unless the machine is going down or asleep. */
-    int radioUp() { return _halting ? -100 : _asleep ? -101 : rtw89_glue_up(); }
+    int radioUp();
     static IOReturn powerEvent(void *target, void *refCon, UInt32 messageType,
                                IOService *provider, void *messageArgument, vm_size_t argSize);
     void sleepRadio();
@@ -168,6 +170,7 @@ private:
     bool _wokeRadioOff = false;
 
     bool _native = false;
+    bool _frontReady = false;
     /* Link changes and finished scans reach IO80211 from a thread of their
      * own: the driver reports them with its locks held, and IO80211 may be
      * waiting for those very locks inside a request of its own. */
@@ -204,5 +207,6 @@ private:
     volatile SInt32 _txBusy = 0;            /* threads inside outputPacket() */
     IOLock *_commandLock = nullptr;     /* serialises setProperties and teardown */
     bool _pciOpen = false;
+    bool _tx6 = false;
     bool _probed = false;
 };
