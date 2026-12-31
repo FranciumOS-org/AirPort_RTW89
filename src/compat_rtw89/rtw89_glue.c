@@ -6,6 +6,7 @@
  */
 #include "rtw89_net80211.h"
 #include "rtw89_glue.h"
+#include "tx6_scan_window.h"
 #if defined(RTW89_MACOS) && defined(OWLY_NATIVE_PEER_DATA) && OWLY_NATIVE_PEER_DATA
 #include "owly_unicast_observe.h"
 #include "owly_radio_timing.h"
@@ -330,7 +331,9 @@ static struct {
     unsigned long scan_started;
     bool scan_connected;                /* the scan started while associated */
     bool awdl_other_bss;                /* the AWDL receive filter is relaxed */
-    unsigned int scan_slice_pos;        /* where the next connected scan starts */
+    bool tx6;
+    unsigned int scan_slice_pos;        /* wildcard rotation */
+    unsigned int list_slice_pos;        /* requested subsets rotate independently */
     u32 last_scan_channels;
     u32 scans_connected;
     u32 scan_ms_connected;
@@ -855,6 +858,7 @@ int rtw89_glue_probe(const struct rtw89_glue_platform *platform,
 
     memset(&glue, 0, sizeof(glue));
     glue.active = true;
+    glue.tx6 = device->tx6;
     glue.plat = *platform;
     glue.drv = drv;
     spin_lock_init(&glue.dma_lock);
@@ -1930,8 +1934,8 @@ static void glue_tx_status(void *ctx, struct sk_buff *skb)
 /*
  * After a scan, networks on the channels it covered that have not been heard
  * for GLUE_BSS_MAX_AGE leave the list. Connected scans cover a few channels
- * each (GLUE_SCAN_SLICE), so the others' networks stay until their turn, or
- * at most GLUE_BSS_MAX_AGE_ANY.
+ * each, so the others' networks stay until their turn, or at most
+ * GLUE_BSS_MAX_AGE_ANY.
  */
 #define GLUE_BSS_MAX_AGE (90 * HZ)
 #define GLUE_BSS_MAX_AGE_ANY (10 * 60 * HZ)
@@ -4122,9 +4126,9 @@ int rtw89_glue_scan_for(const uint8_t *ssid, size_t ssid_len)
 }
 
 /*
- * A scan macOS asked for by name, by channel, or both.  Unlike the plain
- * scan this is never answered from what was heard earlier and never sliced:
- * it is asked for when something is expected to have just appeared.
+ * Preserve name-directed and single-channel probes. macOS also supplies
+ * large channel lists for discovery. On TX6, a connected wildcard list obeys
+ * the same off-channel budget as an unrestricted wildcard request.
  */
 int rtw89_glue_scan_directed(const uint8_t *ssid, size_t ssid_len,
                              const uint16_t *freqs, size_t n_freqs)
@@ -4151,7 +4155,8 @@ static int glue_scan_locked(const u8 *name, size_t name_len,
     struct cfg80211_ssid *ssid;
     struct ieee80211_hw *hw;
     unsigned int n_channels = 0;
-    unsigned int next_slice;
+    unsigned int next_slice = 0;
+    unsigned int *advance = NULL;
     u8 *ies;
     int band, i, ret;
     bool awdl_scan=false;
@@ -4184,20 +4189,13 @@ static int glue_scan_locked(const u8 *name, size_t name_len,
     ssid = (void *)&req->channels[n_channels];
     ies = (u8 *)(ssid + 2);
 
-    /*
-     * Connected, a scan covers the next GLUE_SCAN_SLICE channels only: all of
-     * them took about 5.5 s off the network's channel, and macOS asks every
-     * 30 s, which on a weak 5 GHz link was seconds of no traffic each time. A
-     * slice is about a second; the whole list comes round every few minutes,
-     * as a Mac's own background scans do. Not connected, or looking for one
-     * network by name, all of them. A configured AWDL peer uses four-channel
-     * slices even without an AP.
-     */
+    /* Filter first. req has room for every channel; allocating another
+     * buffer or retaining pointers beyond the request is unnecessary. */
     {
-        bool slice = (glue.vif->cfg.assoc && !name && !n_want) || awdl_scan;
-        const unsigned limit=awdl_scan ? OWLY_NATIVE_SCAN_CHANNELS : GLUE_SCAN_SLICE;
-        unsigned int k = 0, taken = 0, from = slice ? glue.scan_slice_pos : 0;
-
+        const bool limited = glue.tx6 && glue.vif->cfg.assoc && tx6_scan_broad(name_len, n_want);
+        const bool wildcard = !name && !n_want;
+        const bool slice = (glue.vif->cfg.assoc && wildcard) ||
+                           (awdl_scan && (!glue.tx6 || wildcard));
         for (band = 0; band < NUM_NL80211_BANDS; band++) {
             sband = hw->wiphy->bands[band];
             for (i = 0; sband && i < sband->n_channels; i++) {
@@ -4216,20 +4214,33 @@ static int glue_scan_locked(const u8 *name, size_t name_len,
                     if (!wanted)
                         continue;
                 }
-                if (k++ < from)
-                    continue;
-                if (slice && taken == limit)
-                    continue;
                 req->channels[req->n_channels++] = &sband->channels[i];
-                taken++;
             }
         }
-        /* k is now the number of channels: wrap round (once the scan has
-         * started, below) */
-        next_slice = slice && from + taken < k ? from + taken : 0;
         if (!req->n_channels) {
             kfree(sreq);
             return -EINVAL;
+        }
+        if (limited || slice) {
+            unsigned int total = req->n_channels, pos, count, j;
+            advance = glue.tx6 && n_want ? &glue.list_slice_pos : &glue.scan_slice_pos;
+            pos = tx6_scan_offset(*advance, total);
+            if (limited) {
+                const struct ieee80211_channel *first = req->channels[pos];
+                const struct ieee80211_channel *second =
+                    pos + 1 < total ? req->channels[pos + 1] : NULL;
+                const u32 slow = IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_IR;
+                count = tx6_scan_window(total - pos,
+                    first->band == NL80211_BAND_6GHZ || (first->flags & slow),
+                    !second || second->band != first->band || (second->flags & slow));
+            } else {
+                unsigned int limit = awdl_scan ? OWLY_NATIVE_SCAN_CHANNELS : GLUE_SCAN_SLICE;
+                count = min_t(unsigned int, total - pos, limit);
+            }
+            for (j = 0; j < count; ++j)
+                req->channels[j] = req->channels[pos + j];
+            req->n_channels = count;
+            next_slice = tx6_scan_next(pos, count, total);
         }
     }
 
@@ -4274,7 +4285,10 @@ static int glue_scan_locked(const u8 *name, size_t name_len,
 #if defined(OWLY_AWDL_SOFTWARE_SYNC) && OWLY_AWDL_SOFTWARE_SYNC
         owly_sync_recheck();
 #endif
-        glue.scan_slice_pos = next_slice;
+        /* A failed submission or an unrelated directed scan must not
+         * consume the next part of either rotation. */
+        if (advance)
+            *advance = next_slice;
         if (glue.scan_connected)
             glue.scans_connected++;
         /*

@@ -93,6 +93,7 @@ struct rtw89_glue_device {
     uint16_t subsystem_vendor;
     uint16_t subsystem_device;
     uint8_t  revision;
+    bool tx6;  /* Board-specific connected scan policy, set by the PCI probe. */
 
     /* The memory BAR the driver uses for its registers (BAR 2), mapped. */
     volatile void *mmio_base;
