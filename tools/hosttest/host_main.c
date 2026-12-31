@@ -1415,12 +1415,24 @@ static int test_keep(void)
         /* A multi-channel discovery list is broad on TX6. A directed SSID
          * on the same list must still reach every requested channel. */
         const uint16_t channels[] = { 2412, 2437, 2462 };
-        for (int named = 0; named <= 1; ++named) {
+        unsigned int first = 0;
+        for (int step = 0; step < 3; ++step) {
+            const bool named = step == 1;
             const uint8_t *ssid = named ? (const uint8_t *)"testnet" : NULL;
             int sret = rtw89_glue_scan_directed(ssid, named ? 7 : 0, channels, 3);
             EXPECT(sret == 0 || sret == -11);
             rtw89_glue_link(&link);
-            EXPECT(link.last_scan_channels == (tx6_hw_header && !named ? 2u : 3u));
+            if (tx6_hw_header && !named) {
+                /* A previous run may have left one channel at the tail.
+                 * Two slices span the list even with a named probe between. */
+                EXPECT(link.last_scan_channels == 1 || link.last_scan_channels == 2);
+                if (first)
+                    EXPECT(first + link.last_scan_channels == 3);
+                else if (!sret)
+                    first = link.last_scan_channels;
+            } else {
+                EXPECT(link.last_scan_channels == 3);
+            }
             if (!sret)
                 rtw89_glue_test_scan_done();
         }
