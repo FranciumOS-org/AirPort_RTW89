@@ -370,11 +370,11 @@ HOST_SAE       :=
 HOST_LOGS      := hosttest_00 hosttest_fakechip
 else
 HOST_RUNS      := "00:hosttest_00" "ff:hosttest_ff"
-HOST_FAKE_RUNS := "00 ok:hosttest_fakechip" "00 wide c852:hosttest_wide_8852ce" \
+HOST_FAKE_RUNS := "00 ok:hosttest_fakechip" "00 ok c852:hosttest_tx6" "00 wide c852:hosttest_wide_8852ce" \
                   "00 wide c852 eht:hosttest_wide_eht"
 HOST_CHIP_IDS  := $(OTHER_CHIP_IDS)
 HOST_SAE       := yes
-HOST_LOGS      := hosttest_00 hosttest_ff hosttest_fakechip \
+HOST_LOGS      := hosttest_00 hosttest_ff hosttest_fakechip hosttest_tx6 \
                   hosttest_wide_8852ce hosttest_wide_eht sae_test_kernel
 endif
 
@@ -415,7 +415,14 @@ driveravailtest:
 	    -I$(KEXT_SRC) tools/hosttest/driver_avail_test.cpp -o $(BUILD_DIR)/out/driver_avail_test
 	@ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/out/driver_avail_test
 
-hosttest: link scanrequesttest driveravailtest
+.PHONY: tx6test
+tx6test:
+	@mkdir -p $(BUILD_DIR)/out
+	@$(CXX) $(ARCH) $(MINOS) -isysroot $(SDK) -std=gnu++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -I$(KEXT_SRC) -I$(COMPAT89_DIR) tools/hosttest/tx6_test.cpp -o $(BUILD_DIR)/out/tx6_test
+	@ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/out/tx6_test
+
+hosttest: link scanrequesttest driveravailtest tx6test
 	@$(CC) $(ARCH) $(MINOS) -c -O1 -g -Wall -o $(BUILD_DIR)/out/host_kernel.o tools/hosttest/host_kernel.c
 	@$(CC) $(ARCH) $(MINOS) -c -O1 -g -Wall -DOWLY_NATIVE_PEER_DATA=$(OWLY_NATIVE_PEER_DATA) -I$(COMPAT89_DIR) -o $(BUILD_DIR)/out/host_main.o tools/hosttest/host_main.c
 	@$(CC) $(DRIVER_CFLAGS) -MF /dev/null -c tools/hosttest/selftest.c -o $(BUILD_DIR)/out/selftest.o 2> $(BUILD_DIR)/log/hosttest_selftest.log \
@@ -582,7 +589,8 @@ HOSTTEST_STAMP := $(BUILD_DIR)/out/hosttest.passed
 endif
 $(HOSTTEST_STAMP): $(ALL_OBJS) $(wildcard tools/hosttest/*.c tools/hosttest/*.cpp) $(SAE_SRCS) \
                    $(COMPAT89_DIR)/rtw89_crypto.c $(COMPAT89_DIR)/rtw89_tkip.c \
-                   $(KEXT_SRC)/rtw89_scan_ioctl.hpp $(KEXT_SRC)/rtw89_driver_avail.hpp Makefile
+                   $(KEXT_SRC)/rtw89_scan_ioctl.hpp $(KEXT_SRC)/rtw89_driver_avail.hpp \
+                   $(KEXT_SRC)/TX6Board.hpp $(KEXT_SRC)/TX6ScanPolicy.hpp Makefile
 	@rm -f $@
 	@$(MAKE) --no-print-directory hosttest
 	@touch $@
