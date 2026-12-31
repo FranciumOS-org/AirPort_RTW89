@@ -13,6 +13,7 @@
 #include "rtw89_chips.h"
 #include "rtw89_driver_avail.hpp"
 #include "rtw89_scan_ioctl.hpp"
+#include "TX6ScanPolicy.hpp"
 #include "../rtw89_release.h"
 
 #include <IOKit/80211/apple80211_ioctl.h>
@@ -45,11 +46,13 @@ struct AirPort_RTW89::NativeState {
     uint8_t scanOrder[128][6] = {};
     unsigned int scanOrderLen = 0;
     bool scanInProgress = false;
+    bool slicedInFlight = false;
     bool scanBootstrapTried = false;
     uint64_t awdlScansDeferred = 0;
     uint64_t lastConnectedScan = 0;     /* uptime (ns) of the last scan while connected */
-    uint64_t scanAskedAt = 0;           /* uptime (ns) of macOS's previous background scan request */
-    uint64_t scanAskedFrames = 0;       /* data frames (tx+rx) at that request */
+    TX6ScanPolicy stationScan;
+    uint64_t scanAskedAt = 0;
+    uint64_t scanAskedFrames = 0;
     uint64_t scansHeldBusy = 0;         /* requests answered from the cache because the link was busy */
     uint32_t authLower = APPLE80211_AUTHTYPE_OPEN;
     uint32_t authUpper = APPLE80211_AUTHTYPE_NONE;
@@ -448,7 +451,8 @@ void AirPort_RTW89::nativeNotify(UInt32 events)
     if (!_native || _nativeClosing || !_nativeCall)
         return;
     OSBitOrAtomic(events, &_nativeEvents);
-    thread_call_enter(_nativeCall);
+    if (__atomic_load_n(&_frontReady, __ATOMIC_ACQUIRE))
+        thread_call_enter(_nativeCall);
 }
 
 void AirPort_RTW89::nativeEvents()
@@ -504,18 +508,26 @@ void AirPort_RTW89::nativeNotifyDriverAvailable()
     nativeNotify(kNativeEventDriverAvailable);
 }
 
-void AirPort_RTW89::nativePowerChanged()
+// Called from wakeRadio under _commandLock, before availability is posted.
+// No call into the front is allowed while that lock is held.
+void AirPort_RTW89::nativeResetScanState()
 {
     if (_ns) {
         /* Clear pre-sleep scan throttling so macOS reconnects immediately
          * after S3 resume instead of waiting for a stale scan gap. */
         _ns->scanInProgress = false;
         _ns->scanBootstrapTried = false;
+        _ns->slicedInFlight = false;
         _ns->lastConnectedScan = 0;
         _ns->scanAskedAt = 0;
+        _ns->stationScan = TX6ScanPolicy{};
         _ns->driverAvailCapsPosts = 0;
         _ns->lastDriverAvailPost = 0;
     }
+}
+
+void AirPort_RTW89::nativePowerChanged()
+{
     nativePost(APPLE80211_M_POWER_CHANGED);
 }
 
@@ -562,14 +574,21 @@ bool AirPort_RTW89::connectFront()
         if (!front && wait > 100ULL * 1000 * 1000)
             LOG("the front is installed but did not start within 30 s");
     }
-    if (!front || !name) {
+    if (!front || !name || front->getProvider() != _pci) {
         OSSafeReleaseNULL(name);
         OSSafeReleaseNULL(front);
         return false;
     }
 
     _ns = new NativeState;
-    _nativeCall = thread_call_allocate(nativeEventsCall, this);
+    _nativeCall = _ns ? thread_call_allocate(nativeEventsCall, this) : nullptr;
+    if (!_nativeCall) {
+        delete _ns;
+        _ns = nullptr;
+        name->release();
+        front->release();
+        return false;
+    }
     back.version = RTW89_FRONT_API_VERSION;
     back.ctx = this;
     back.get_mac = backGetMac;
@@ -587,12 +606,16 @@ bool AirPort_RTW89::connectFront()
     back.native_window=backNativeWindow;
 #endif
 
+    __atomic_store_n(&_frontReady, false, __ATOMIC_RELEASE);
     _native = true;         /* the callbacks below may come during the call */
     ret = front->callPlatformFunction(name, true, &back, &_ns->front, nullptr, nullptr);
     name->release();
     if (ret != kIOReturnSuccess) {
         LOG("the front refused the connection: 0x%x", ret);
         _native = false;
+        /* No nativeEventsCall was queued during negotiation. */
+        thread_call_free(_nativeCall);
+        _nativeCall = nullptr;
         delete _ns;
         _ns = nullptr;
         front->release();
@@ -611,6 +634,10 @@ bool AirPort_RTW89::connectFront()
         return false;
     }
 #endif
+    /* Replay notifications raised synchronously by the connect call.
+     * A refused front must never have a queued callback using its state. */
+    __atomic_store_n(&_frontReady, true, __ATOMIC_RELEASE);
+    nativeNotify(0);  /* Schedule a drain even if there are no new event bits. */
     _dataReady = true;
     /* macOS decides when to join and when to join again */
     rtw89_glue_set_rejoin(false);
@@ -1311,6 +1338,7 @@ bool AirPort_RTW89::joinAfterScan(const uint8_t *ssid, uint32_t ssidLen)
 
     for (waited = 0; rtw89_glue_scanning() && waited < 8000; waited += 100)
         IOSleep(100);
+    _ns->slicedInFlight = false;
     _ns->scanInProgress = true;
     ret = rtw89_glue_scan_for(ssid, ssidLen);
     if (ret) {
@@ -1436,6 +1464,11 @@ int AirPort_RTW89::nativeAssociate(void *data)
                                            (const char *)password, passwordLen);
         else
             ret = rtw89_glue_join_pmk(d->ad_ssid, d->ad_ssid_len, nullptr, pmk);
+    }
+    if (_tx6 && !ret) {
+        uint64_t now;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+        _ns->stationScan.join(now, (uint64_t)link.tx_frames + link.rx_frames);
     }
     IOLockUnlock(_commandLock);
     LOG("join requested by macOS (%s, upper auth 0x%x, %u-byte name): %d",
@@ -1626,10 +1659,8 @@ int AirPort_RTW89::nativeRequest(bool isSet, int number, void *data)
 
         if (!isSet)
             return kIOReturnUnsupported;
-        /* a second request while one runs is answered by the same scan */
-        if (_ns->scanInProgress)
-            return kIOReturnSuccess;
-        _ns->scanCursor = 0;
+        // Decide whether requests can be coalesced only after parsing
+        // the target and serializing with the hardware submission.
         /*
          * What was actually asked for. Until now the request was thrown away
          * and every scan was a wildcard one: macOS says which network and
@@ -1658,62 +1689,72 @@ int AirPort_RTW89::nativeRequest(bool isSet, int number, void *data)
             }
         }
 
-        /* RTLAirLink: while an AWDL peer is configured, scans are thinned
-         * like connected ones, so the radio keeps to the peer's windows. A
-         * scan that names a network or channels is still always made. */
-        bool awdlBusy=false;
-        const bool awdlProtected=rtw89_glue_awdl_scan_protect(&awdlBusy);
-        setProperty("OwlyNativeScanProtected",awdlProtected);
-        setProperty("OwlyNativeScanBusy",awdlBusy);
-        if ((link.state != RTW89_GLUE_LINK_DOWN || awdlProtected) && !wantSsidLen && !nWantFreqs) {
-            /*
-             * Connected (or with a real AWDL peer), and nothing in particular asked for: a real scan at
-             * most every kConnectedScanGap, the firmware going back to the
-             * access point's channel in between (rtw89's hw_scan with the
-             * operating channel, as on Linux). Requests in between, and any
-             * while joining, are answered from what has been heard. Without
-             * the real ones a network that comes up later never appeared in
-             * the list.
-             *
-             * A request that names a network or a channel never comes here:
-             * it is asked for because something is expected to have just
-             * appeared, which is exactly what the cache cannot know about.
-             */
-            uint64_t now;
+        // An explicit name or single frequency can be a phone hotspot
+        // or a join probe. Never hold either one behind a station timer.
+        const bool wildcard = !wantSsidLen && !nWantFreqs;
+        const bool broad = _tx6 ? tx6_scan_broad(wantSsidLen, nWantFreqs) : wildcard;
+        bool awdlBusy = false;
+        const bool awdlProtected = rtw89_glue_awdl_scan_protect(&awdlBusy);
+        setProperty("OwlyNativeScanProtected", awdlProtected);
+        setProperty("OwlyNativeScanBusy", awdlBusy);
 
-            absolutetime_to_nanoseconds(mach_absolute_time(), &now);
-            const uint64_t frames = (uint64_t)link.tx_frames + link.rx_frames;
-            const bool busy = isConnected(link) &&
-                rtw89_station_scan_busy(now, _ns->scanAskedAt, frames, _ns->scanAskedFrames);
-            _ns->scanAskedAt = now;
-            _ns->scanAskedFrames = frames;
-            if ((link.state!=RTW89_GLUE_LINK_DOWN && !isConnected(link)) ||
-                owly_native_scan_cached(true,awdlProtected && awdlBusy,now,_ns->lastConnectedScan) ||
-                rtw89_station_scan_cached(busy, now, _ns->lastConnectedScan)) {
-                UInt32 result = 0;
-                if (busy && !awdlProtected)
-                    setProperty("RTW89ScansHeldBusy", ++_ns->scansHeldBusy, 64);
-                if(awdlProtected) {
-                    setProperty("OwlyNativeScansDeferred",++_ns->awdlScansDeferred,64);
-                    _ns->scanBootstrapTried=true;
-                }
-                nativePost(APPLE80211_M_SCAN_DONE, &result, sizeof(result));
-                return kIOReturnSuccess;
-            }
-            _ns->lastConnectedScan = now;
-        }
-        _ns->scanInProgress = true;
         IOLockLock(_commandLock);
+        if (_ns->scanInProgress) {
+            // A partial background slice cannot answer a new directed probe.
+            const bool retry = !broad && _ns->slicedInFlight;
+            IOLockUnlock(_commandLock);
+            return retry ? kIOReturnBusy : kIOReturnSuccess;
+        }
+        _ns->scanCursor = 0;
+        rtw89_glue_link(&link);
+        uint64_t now;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+        const bool connected = isConnected(link);
+        const bool paced = (broad && connected) || (wildcard && awdlProtected);
+        bool busy = false, hold = false;
+        if (connected && broad) {
+            const uint64_t frames = (uint64_t)link.tx_frames + link.rx_frames;
+            if (_tx6) {
+                const auto decision = _ns->stationScan.evaluate(now, frames, _ns->lastConnectedScan);
+                hold = decision != TX6ScanPolicy::Allow;
+                busy = decision == TX6ScanPolicy::ModerateTraffic ||
+                       decision == TX6ScanPolicy::HeavyTraffic;
+            } else {
+                busy = rtw89_station_scan_busy(now, _ns->scanAskedAt, frames, _ns->scanAskedFrames);
+                _ns->scanAskedAt = now;
+                _ns->scanAskedFrames = frames;
+                hold = rtw89_station_scan_cached(busy, now, _ns->lastConnectedScan);
+            }
+        }
+        const bool deferPeer = paced && awdlProtected &&
+            owly_native_scan_cached(true, awdlBusy, now, _ns->lastConnectedScan);
+        if ((broad && isJoining(link)) || deferPeer || hold) {
+            UInt32 result = 0;
+            if (busy && !awdlProtected)
+                setProperty("RTW89ScansHeldBusy", ++_ns->scansHeldBusy, 64);
+            if (deferPeer) {
+                setProperty("OwlyNativeScansDeferred", ++_ns->awdlScansDeferred, 64);
+                _ns->scanBootstrapTried = true;
+            }
+            IOLockUnlock(_commandLock);
+            // A post can synchronously re-enter us.
+            nativePost(APPLE80211_M_SCAN_DONE, &result, sizeof(result));
+            return kIOReturnSuccess;
+        }
+        _ns->slicedInFlight = _tx6 && paced;
+        _ns->scanInProgress = true;
         if (wantSsidLen || nWantFreqs)
             ret = rtw89_glue_scan_directed(wantSsidLen ? wantSsid : nullptr, wantSsidLen,
                                            nWantFreqs ? wantFreqs : nullptr, nWantFreqs);
         else
             ret = rtw89_glue_scan();
-        IOLockUnlock(_commandLock);
-        if (ret) {
+        if (ret)
             _ns->scanInProgress = false;
+        else if (paced)
+            _ns->lastConnectedScan = now;
+        IOLockUnlock(_commandLock);
+        if (ret)
             return ret == -16 ? kIOReturnBusy : kIOReturnError;
-        }
         return kIOReturnSuccess;
     }
     case APPLE80211_IOC_SCANCACHE_CLEAR:
@@ -1786,15 +1827,21 @@ int AirPort_RTW89::nativeRequest(bool isSet, int number, void *data)
                 setProperty("OwlyNativeScansDeferred",++_ns->awdlScansDeferred,64);
                 return 5; /* no new results; do not restart RF scan from GET */
             }
-            if(awdlProtected)_ns->lastConnectedScan=now;
-            _ns->scanInProgress = true;
             IOLockLock(_commandLock);
-            ret = rtw89_glue_scan();
-            IOLockUnlock(_commandLock);
-            if (ret) {
-                _ns->scanInProgress = false;
-                return kIOReturnError;
+            if (_ns->scanInProgress) {
+                IOLockUnlock(_commandLock);
+                return kIOReturnBusy;
             }
+            _ns->slicedInFlight = _tx6 && awdlProtected;
+            _ns->scanInProgress = true;
+            ret = rtw89_glue_scan();
+            if (ret)
+                _ns->scanInProgress = false;
+            else if (awdlProtected)
+                _ns->lastConnectedScan = now;
+            IOLockUnlock(_commandLock);
+            if (ret)
+                return kIOReturnError;
             return kIOReturnBusy;
         }
         _ns->scanCursor = 0;
