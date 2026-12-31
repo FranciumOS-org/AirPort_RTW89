@@ -14,7 +14,22 @@
 #define rtw89_chip_info_setup rtw89_real_chip_info_setup
 #define rtw89_core_start rtw89_real_core_start
 #define rtw89_core_stop rtw89_real_core_stop
+#include "core.h"
+/* Test process only. 8852C asks hardware to insert the CCMP header.
+ * Pass the actual descriptor's PN to the simulated AP before DMA takes
+ * ownership. Do not generate a second PN or modify the transmitted skb. */
+extern void tx6_observe_ccmp(const u8 *, size_t, const u8 *, u8);
+static int tx6_write(struct rtw89_dev *dev, struct rtw89_core_tx_request *req)
+{
+    const struct rtw89_tx_desc_info *desc = &req->desc_info;
+    if (dev->chip->chip_id == RTL8852C && desc->sec_en &&
+        desc->sec_type == RTW89_SEC_KEY_TYPE_CCMP128 && desc->wp_offset == 1)
+        tx6_observe_ccmp(req->skb->data, req->skb->len, desc->sec_seq, desc->sec_keyid);
+    return rtw89_hci_tx_write(dev, req);
+}
+#define rtw89_hci_tx_write tx6_write
 #include "rtw89_core_wrap.c"
+#undef rtw89_hci_tx_write
 #undef rtw89_chip_info_setup
 #undef rtw89_core_start
 #undef rtw89_core_stop

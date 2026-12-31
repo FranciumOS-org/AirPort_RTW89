@@ -291,6 +291,7 @@ static void sta_rx_frame(void *ctx, const uint8_t *frame, size_t len)
         memcpy(sta_rx.frame, frame, len);
 }
 
+static bool tx6_hw_header;
 static void ap_tx_tap(const uint8_t *frame, size_t len)
 {
     static const uint8_t llc[8] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e };
@@ -377,7 +378,7 @@ static void ap_tx_tap(const uint8_t *frame, size_t len)
         if (len <= sizeof(ap.data)) {
             memcpy(ap.data, frame, len);
             ap.data_len = len;
-            ap.data_count++;
+            __atomic_add_fetch(&ap.data_count, 1, __ATOMIC_RELEASE);
         }
         return;
     }
@@ -387,6 +388,41 @@ static void ap_tx_tap(const uint8_t *frame, size_t len)
     memcpy(ap.eapol, frame + hdrlen + 8, ap.eapol_len);
     ap.eapol_protected = prot;
     ap.eapol_count++;
+}
+
+/* Leave the ordinary tap alone except for data whose header is filled
+ * later by 8852C. Recreate that header from the driver's TX descriptor
+ * in a test-local copy, retaining all the original AP assertions. */
+static void tx6_data_tap(const uint8_t *frame, size_t len)
+{
+    if (!tx6_hw_header || len < 2 || !(frame[1] & 0x40))
+        ap_tx_tap(frame, len);
+}
+
+void tx6_observe_ccmp(const uint8_t *frame, size_t len, const uint8_t *pn, uint8_t key)
+{
+    uint8_t packet[sizeof(ap.data)];
+    if (!tx6_hw_header || len < 24 || len > sizeof(packet)-8 ||
+        (frame[0] & 0x0c) != 8 || !(frame[1] & 0x40))
+        return;
+    size_t offset = (frame[0] & 0x80) ? 26 : 24;
+    if (len < offset) return;
+    memcpy(packet, frame, offset);
+    uint8_t *iv = packet + offset;
+    iv[0] = pn[0]; iv[1] = pn[1]; iv[2] = 0; iv[3] = 0x20 | (key << 6);
+    memcpy(iv + 4, pn + 2, 4);
+    memcpy(iv + 8, frame + offset, len - offset);
+    ap_tx_tap(packet, len + 8);
+}
+
+static bool ap_wait_data(int count)
+{
+    for (int i = 0; i < 1000; ++i) {
+        if (__atomic_load_n(&ap.data_count, __ATOMIC_ACQUIRE) >= count)
+            return true;
+        usleep(1000);
+    }
+    return false;
 }
 
 static int ap_wait_eapol(int count)
@@ -705,9 +741,9 @@ static int test_data(void)
     eth[12] = 0x08; eth[13] = 0x00;
     memcpy(eth + 14, test_ip, sizeof(test_ip));
     pn = ap.eapol_pn;
-    n = ap.data_count;
+    n = __atomic_load_n(&ap.data_count, __ATOMIC_ACQUIRE);
     EXPECT(sta_tx(eth, sizeof(eth)) == 0);
-    EXPECT(ap.data_count == n + 1);
+    EXPECT(ap_wait_data(n + 1) && __atomic_load_n(&ap.data_count, __ATOMIC_ACQUIRE) == n + 1);
     /* QoS data to the DS, protected; receiver the AP, source us, destination the peer */
     EXPECT(f[0] == 0x88 && f[1] == 0x41);
     EXPECT(!memcmp(f + 4, ap_mac, 6) && !memcmp(f + 10, sta_mac, 6) && !memcmp(f + 16, peer_mac, 6));
@@ -718,10 +754,12 @@ static int test_data(void)
     EXPECT(ap.data_len == 34 + 8 + sizeof(test_ip) && !memcmp(f + 42, test_ip, sizeof(test_ip)));
     /* sequence numbers count per TID */
     EXPECT(sta_tx(eth, sizeof(eth)) == 0);
+    EXPECT(ap_wait_data(n + 2));
     EXPECT((f[22] >> 4 | f[23] << 4) == 1 && (f[26] | f[27] << 8) == (int)pn + 2);
     /* an 802.3 frame (a length instead of a type) keeps its own LLC header */
     eth[12] = 0x00; eth[13] = sizeof(test_ip);
     EXPECT(sta_tx(eth, sizeof(eth)) == 0);
+    EXPECT(ap_wait_data(n + 3));
     EXPECT((f[24] & 0x0f) == 0 && ap.data_len == 34 + sizeof(test_ip) &&
            !memcmp(f + 34, test_ip, sizeof(test_ip)));
     /* frames that are not from this interface are not sent */
@@ -1369,11 +1407,23 @@ static int test_keep(void)
 
             EXPECT(sret == 0 || sret == -11);   /* Linux's EAGAIN, not macOS's 35 */
             rtw89_glue_link(&link);
-            EXPECT(link.last_scan_channels >= 1 && link.last_scan_channels <= 8);
+            EXPECT(link.last_scan_channels >= 1 && link.last_scan_channels <= (tx6_hw_header ? 2u : 8u));
             if (!sret)
                 rtw89_glue_test_scan_done();
         }
         printf("== connected scan: %u channel(s)\n", link.last_scan_channels);
+        /* A multi-channel discovery list is broad on TX6. A directed SSID
+         * on the same list must still reach every requested channel. */
+        const uint16_t channels[] = { 2412, 2437, 2462 };
+        for (int named = 0; named <= 1; ++named) {
+            const uint8_t *ssid = named ? (const uint8_t *)"testnet" : NULL;
+            int sret = rtw89_glue_scan_directed(ssid, named ? 7 : 0, channels, 3);
+            EXPECT(sret == 0 || sret == -11);
+            rtw89_glue_link(&link);
+            EXPECT(link.last_scan_channels == (tx6_hw_header && !named ? 2u : 3u));
+            if (!sret)
+                rtw89_glue_test_scan_done();
+        }
         /* the network we are on is still listed */
         EXPECT(rtw89_glue_find_bss(ap_mac, &found, NULL, 0, NULL, NULL));
         EXPECT(link.state == RTW89_GLUE_LINK_CONNECTED);
@@ -2094,7 +2144,7 @@ static int test_join(void)
 
 #define EXPECT(cond) do { if (!(cond)) { failures++; printf("== FAIL %s\n", #cond); } } while (0)
     rtw89_mlme_set_tx_tap(ap_tx_tap);
-    rtw89_data_set_tx_tap(ap_tx_tap);
+    rtw89_data_set_tx_tap(tx6_data_tap);
     /* each of these looks at what one join does; coming back by itself has
      * its own test at the end */
     rtw89_glue_set_rejoin(false);
@@ -2327,15 +2377,18 @@ static int test_join(void)
     EXPECT(dual_join("dualban4", -1) == 2437);
     EXPECT(link_state() == RTW89_GLUE_LINK_DOWN);
 
-    /* the same AP on 160 MHz (channels 36-64, centre 50): this card stays in
-     * the 80 MHz half that has the control channel */
+    /* 8852C can use all 160 MHz. 8852B uses the primary half. */
     ap5_ies[AP5_VHT_OPER + 2] = 2;
     ap5_ies[AP5_VHT_OPER + 3] = 50;
     ap_send_beacon();
     EXPECT(join_testnet(AP_PASSWORD, 0));
     EXPECT(wait_link(RTW89_GLUE_LINK_ASSOCIATED));
     rtw89_glue_link(&link);
-    EXPECT(link.width == 80 && link.center_freq == 5210 && link.mode == 2);
+    if (tx6_hw_header) {
+        EXPECT(link.width == 160 && link.center_freq == 5250 && link.mode == 2);
+    } else {
+        EXPECT(link.width == 80 && link.center_freq == 5210 && link.mode == 2);
+    }
     rtw89_glue_leave();
 
     /* VHT operation that contradicts the HT element (an 80 MHz channel the
@@ -2371,11 +2424,14 @@ static int test_join(void)
     rtw89_glue_link(&link);
     EXPECT(link.width == 80 && link.center_freq == 5210 && link.mode == 3 && link.nss == 2);
     {
-        /* our HE capabilities: no PPE thresholds, rates for 80 MHz only, and
-         * of the widths 40/80 MHz on 5 GHz alone */
+        /* 8852C adds another pair of rate maps for 160 MHz. */
         const uint8_t *he = sta_assoc_ext_ie(35);
 
-        EXPECT(he && he[1] == 22 && he[3 + 6] == 0x04);
+        if (tx6_hw_header) {
+            EXPECT(he && he[1] == 26 && he[3 + 6] == 0x0c);
+        } else {
+            EXPECT(he && he[1] == 22 && he[3 + 6] == 0x04);
+        }
         EXPECT(he && he[3 + 17] == 0xfa && he[3 + 18] == 0xff);
         EXPECT(sta_assoc_ie(191) != NULL);
     }
@@ -2870,6 +2926,17 @@ int main(int argc, char **argv)
     /* another chip's PCI ID (hex), for the dead-device rounds */
     if (argc > 3)
         dev.device = (uint16_t)strtoul(argv[3], NULL, 16);
+    /* TX6: use the subsystem and revision observed on the ASUS board. */
+    if (dev.device == 0xc852 && expect_ok && !strcmp(argv[2], "ok")) {
+        dev.tx6 = true;
+        tx6_hw_header = true;
+        dev.subsystem_vendor = 0x105b;
+        dev.subsystem_device = 0xe110;
+        dev.revision = 1;
+        cfg[0x08] = dev.revision;
+        cfg[0x2c] = 0x5b; cfg[0x2d] = 0x10;
+        cfg[0x2e] = 0x10; cfg[0x2f] = 0xe1;
+    }
     /* the 6 GHz and 802.11be test alone, once, as a chip that has them */
     if (argc > 2 && !strcmp(argv[2], "wide")) {
         wide_mode = 1;
